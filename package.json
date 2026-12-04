@@ -1,0 +1,19 @@
+{
+  "name": "cloud-acp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "cloud-acp": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.1"
+  }
+}
