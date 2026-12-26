@@ -161,6 +161,113 @@ async function codex(turn, env) {
   requireSuccess(result, complete && sawThread, detail, "Codex Cloud");
 }
 
+const DEFAULT_CLAUDE_MODELS = [
+  { id: "opus", name: "Claude Opus (Cloud)", description: "Most capable Anthropic model for complex cloud coding tasks" },
+  { id: "sonnet", name: "Claude Sonnet (Cloud)", description: "Fast, capable Anthropic model for everyday cloud coding tasks" },
+  { id: "haiku", name: "Claude Haiku (Cloud)", description: "Lightweight Anthropic model for quick cloud checks" },
+];
+
+const CLAUDE_EFFORT_LEVELS = [
+  { value: "low", name: "Low", description: "Fastest responses with light reasoning" },
+  { value: "medium", name: "Medium", description: "Balanced reasoning effort" },
+  { value: "high", name: "High", description: "Deep reasoning for complex coding tasks" },
+  { value: "xhigh", name: "Extra High", description: "Extended deep reasoning for difficult tasks" },
+  { value: "max", name: "Max", description: "Maximum reasoning effort" },
+];
+
+const VALID_EFFORTS = new Set(CLAUDE_EFFORT_LEVELS.map((level) => level.value));
+
+export function claudeModelOptions(env = process.env) {
+  const custom = (env.CLOUD_ACP_CLAUDE_MODELS || "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [id, ...nameParts] = entry.split("=");
+      const cleanId = id.trim();
+      const name = nameParts.join("=").trim() || cleanId;
+      return cleanId ? { id: cleanId, name, description: "Custom Anthropic model for Claude Cloud" } : null;
+    })
+    .filter(Boolean);
+  const models = custom.length > 0 ? custom : DEFAULT_CLAUDE_MODELS;
+  const seen = new Set(models.map((m) => m.id));
+  const configured = env.CLOUD_ACP_CLAUDE_MODEL?.trim();
+  if (configured && configured !== "default" && !seen.has(configured)) {
+    return [{ id: configured, name: configured, description: "Configured Anthropic model for Claude Cloud" }, ...models];
+  }
+  return models;
+}
+
+export function buildClaudeSessionConfig(session, env = process.env) {
+  const models = claudeModelOptions(env);
+  const defaultModel = (env.CLOUD_ACP_CLAUDE_MODEL && env.CLOUD_ACP_CLAUDE_MODEL !== "default")
+    ? env.CLOUD_ACP_CLAUDE_MODEL.trim()
+    : models[0].id;
+  const currentModel = (session?.selectedModel && session.selectedModel !== "default")
+    ? session.selectedModel
+    : defaultModel;
+  const defaultEffort = VALID_EFFORTS.has(env.CLOUD_ACP_CLAUDE_EFFORT || "")
+    ? env.CLOUD_ACP_CLAUDE_EFFORT
+    : "high";
+  const currentEffort = VALID_EFFORTS.has(session?.selectedEffort || "")
+    ? session.selectedEffort
+    : defaultEffort;
+
+  return {
+    configOptions: [
+      {
+        id: "model",
+        name: "Model",
+        description: "Anthropic model used for Claude Cloud sessions",
+        category: "model",
+        type: "select",
+        currentValue: currentModel,
+        options: models.map((m) => ({
+          value: m.id,
+          name: m.name,
+          description: m.description,
+        })),
+      },
+      {
+        id: "thought_level",
+        name: "Effort",
+        description: "Reasoning effort passed to Claude Cloud (--effort)",
+        category: "thought_level",
+        type: "select",
+        currentValue: currentEffort,
+        options: CLAUDE_EFFORT_LEVELS,
+      },
+    ],
+  };
+}
+
+export function applyClaudeConfigOption(session, configId, value, env = process.env) {
+  if (configId === "model") {
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error("Expected a non-empty model value");
+    }
+    const clean = value.trim();
+    if (clean === "default") {
+      delete session.selectedModel;
+      return buildClaudeSessionConfig(session, env);
+    }
+    const allowed = new Set(claudeModelOptions(env).map((m) => m.id));
+    if (!allowed.has(clean) && !/^claude-[a-z0-9.-]+$/i.test(clean)) {
+      throw new Error(`Unsupported Claude Cloud model: ${clean}`);
+    }
+    session.selectedModel = clean;
+    return buildClaudeSessionConfig(session, env);
+  }
+  if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
+    if (typeof value !== "string" || !VALID_EFFORTS.has(value.trim())) {
+      throw new Error(`Unsupported Claude Cloud effort level: ${value}`);
+    }
+    session.selectedEffort = value.trim();
+    return buildClaudeSessionConfig(session, env);
+  }
+  throw new Error(`Unknown Claude Cloud config option: ${configId}`);
+}
+
 const claudeSessionIdInOutput = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+)((?:session|cse)_[A-Za-z0-9]+)\b/;
 const attachCommandPattern = /^(?:\/?(attach|watch)(?:\s+--watch)?\s+)?(?:https:\/\/claude\.ai\/code\/)?((?:session|cse)_[A-Za-z0-9]+)(?:\?\S*)?$/i;
 const syncCommandPattern = /^\/?(?:sync|refresh)$/i;
@@ -388,6 +495,11 @@ async function watchClaudeUntilDone(turn, env, {
           status: event.hookEvent === "PostToolUseFailure" ? "failed" : "completed",
           content: text ? [{ type: "content", content: { type: "text", text } }] : [],
         });
+      } else if (event.hookEvent === "UserPromptSubmit" && event.prompt) {
+        await turn.emit(`**Cloud message:**\n> ${event.prompt.split(/\r?\n/)[0].slice(0, 240)}\n\n`);
+      } else if (event.hookEvent === "Notification" && event.message) {
+        const prefix = event.title ? `${event.title}: ` : "";
+        await turn.emit(`*Cloud notice:* ${prefix}${event.message}\n\n`);
       } else if (event.hookEvent === "Stop") {
         stopHookEvent = event;
         activeSleep?.wake();
@@ -534,11 +646,11 @@ function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-function launchCloudPtyCommand(binary, prompt, env = process.env) {
+function launchCloudPtyCommand(binary, prompt, { model, effort } = {}) {
   const taskArg = "Task:\n" + prompt;
   const extra = [];
-  if (env.CLOUD_ACP_CLAUDE_MODEL) extra.push("--model", env.CLOUD_ACP_CLAUDE_MODEL);
-  if (env.CLOUD_ACP_CLAUDE_EFFORT) extra.push("--effort", env.CLOUD_ACP_CLAUDE_EFFORT);
+  if (model && model !== "default") extra.push("--model", model);
+  if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort);
   if (process.platform === "darwin") {
     return { command: "/usr/bin/script", args: ["-q", "/dev/null", binary, "--cloud", taskArg, ...extra] };
   }
@@ -550,9 +662,24 @@ function launchCloudPtyCommand(binary, prompt, env = process.env) {
   throw new Error("Starting Claude Cloud sessions requires macOS or Linux in this version");
 }
 
+function branchSlugFromPrompt(prompt) {
+  const firstLine = String(prompt || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*`\s-]+/, "").trim())
+    .find(Boolean) || "";
+  const slug = firstLine
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28)
+    .replace(/-+$/, "");
+  const suffix = randomBytes(2).toString("hex");
+  return slug ? `claude/acp-${slug}-${suffix}` : `claude/acp-${randomBytes(4).toString("hex")}`;
+}
+
 // Creating an isolated pushed branch in a disposable worktree lets parallel cloud sessions
 // start cleanly from origin without colliding or touching the user's local checkout.
-async function prepareIsolatedCloudWorktree(cwd, env) {
+async function prepareIsolatedCloudWorktree(cwd, prompt, env) {
   if (env.CLOUD_ACP_AUTO_BRANCH !== "1") return null;
   const repo = await readGitOriginSlug(cwd).catch(() => null);
   if (!repo) return null;
@@ -573,7 +700,7 @@ async function prepareIsolatedCloudWorktree(cwd, env) {
     if (remoteHasBranch) baseRef = currentBranch;
   }
 
-  const branch = `claude/acp-${randomBytes(4).toString("hex")}`;
+  const branch = branchSlugFromPrompt(prompt);
   const workDir = await mkdtemp(join(tmpdir(), "cloud-acp-launch-"));
   const worktreeDir = join(workDir, "repo");
   let worktreeAdded = false;
@@ -683,11 +810,13 @@ async function claude(turn, env) {
     return;
   }
 
-  const isolated = await prepareIsolatedCloudWorktree(turn.cwd, env);
+  const isolated = await prepareIsolatedCloudWorktree(turn.cwd, turn.prompt, env);
   const launchPrompt = isolated
     ? `${turn.prompt}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
     : turn.prompt;
-  const pty = launchCloudPtyCommand(binary, launchPrompt, env);
+  const launchModel = turn.session.selectedModel || env.CLOUD_ACP_CLAUDE_MODEL || undefined;
+  const launchEffort = turn.session.selectedEffort || env.CLOUD_ACP_CLAUDE_EFFORT || undefined;
+  const pty = launchCloudPtyCommand(binary, launchPrompt, { model: launchModel, effort: launchEffort });
   const launchTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
   let sessionId;
   let output = "";
@@ -706,12 +835,16 @@ async function claude(turn, env) {
         if (!sessionId && id) {
           await turn.remember(id);
           if (isolated) {
-            await turn.updateSession?.({ repo: isolated.repo, branch: isolated.branch });
+            await turn.updateSession?.({ repo: isolated.repo, branch: isolated.branch, baseRef: isolated.baseRef });
           }
           sessionId = id;
           turn.remoteId = id;
-          const branchNote = isolated ? ` · Branch: \`${isolated.branch}\`` : "";
-          await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + branchNote);
+          const metaParts = [];
+          if (isolated) metaParts.push(`Branch: \`${isolated.branch}\``);
+          if (launchModel && launchModel !== "default") metaParts.push(`Model: \`${launchModel}\``);
+          if (launchEffort) metaParts.push(`Effort: \`${launchEffort}\``);
+          const metaNote = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
+          await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + metaNote);
         }
       },
       { timeout: 120_000, interrupt: "SIGTERM" },
@@ -724,11 +857,17 @@ async function claude(turn, env) {
   const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
   if (canPoll) {
     await turn.emit("\n\n");
-    await watchClaudeUntilDone(turn, env, {
+    const outcome = await watchClaudeUntilDone(turn, env, {
       requireNewEvent: false,
       resetCursor: true,
       suppressUserPrompt: "Task:\n" + launchPrompt,
     });
+    if (outcome?.settled && isolated) {
+      await turn.emit(
+        `\n---\nCloud session finished on \`${isolated.branch}\` (base \`${isolated.baseRef}\`). ` +
+        `Review with \`git fetch origin ${isolated.branch} && git diff origin/${isolated.baseRef}...origin/${isolated.branch}\` · ${claudeLink(sessionId)}\n`,
+      );
+    }
   }
 }
 

@@ -39,16 +39,25 @@ export class Sessions {
     this.directory = directory;
     this.transcriptsDirectory = join(directory, "transcripts");
     this.mediaDirectory = join(directory, "media");
+    // Unstarted sessions (e.g. client health probes that call session/new without prompting)
+    // stay in memory until remember() attaches a real remoteId.
+    this.ephemeral = new Map();
   }
 
-  async create(cwd) {
-    const session = { sessionId: randomUUID(), cwd, updatedAt: new Date().toISOString() };
-    await this.save(session);
+  async create(cwd, defaults = {}) {
+    const session = {
+      sessionId: randomUUID(),
+      cwd,
+      updatedAt: new Date().toISOString(),
+      ...defaults,
+    };
+    this.ephemeral.set(session.sessionId, session);
     return session;
   }
 
   async get(sessionId) {
     if (!sessionIdPattern.test(sessionId)) return undefined;
+    if (this.ephemeral.has(sessionId)) return this.ephemeral.get(sessionId);
     try {
       const raw = await readFile(join(this.directory, sessionId + ".json"), "utf8");
       return JSON.parse(raw);
@@ -58,7 +67,34 @@ export class Sessions {
   }
 
   async save(session) {
+    if (!session.remoteId) {
+      this.ephemeral.set(session.sessionId, session);
+      return;
+    }
+    this.ephemeral.delete(session.sessionId);
     await writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory);
+  }
+
+  async pruneEmpty() {
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return [];
+    });
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      const fullPath = join(this.directory, entry.name);
+      try {
+        const parsed = JSON.parse(await readFile(fullPath, "utf8"));
+        if (!parsed?.remoteId) {
+          await rm(fullPath, { force: true });
+          removed += 1;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return removed;
   }
 
   async all() {

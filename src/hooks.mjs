@@ -1,5 +1,9 @@
+import { execFile as execFileCallback } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
+
+const execFile = promisify(execFileCallback);
 
 export const HOOK_SCRIPT_REL_PATH = ".claude/hooks/cloud-acp-hook.mjs";
 
@@ -79,15 +83,54 @@ try {
 
 const HOOK_EVENTS = [
   { name: "SessionStart", timeout: 10 },
+  { name: "UserPromptSubmit", timeout: 10 },
   { name: "PreToolUse", timeout: 10 },
   { name: "PostToolUse", timeout: 10 },
   { name: "PostToolUseFailure", timeout: 10 },
   { name: "PermissionRequest", timeout: 540 },
+  { name: "Notification", timeout: 10 },
   { name: "Stop", timeout: 10 },
 ];
 
 function hookCommandFor(eventName) {
   return `node "\${CLAUDE_PROJECT_DIR:-.}/${HOOK_SCRIPT_REL_PATH}" ${eventName}`;
+}
+
+async function isGitIgnored(repoDir, relPath) {
+  try {
+    await execFile("git", ["-C", repoDir, "check-ignore", "-q", relPath], { timeout: 5_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureNotGitIgnored(repoDir) {
+  const scriptIgnored = await isGitIgnored(repoDir, HOOK_SCRIPT_REL_PATH);
+  const settingsIgnored = await isGitIgnored(repoDir, ".claude/settings.json");
+  if (!scriptIgnored && !settingsIgnored) return { gitignoreUpdated: false, addedRules: [] };
+
+  const gitignorePath = join(repoDir, ".gitignore");
+  const existing = await readFile(gitignorePath, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing === null) return { gitignoreUpdated: false, addedRules: [] };
+
+  const lines = existing.split(/\r?\n/).map((line) => line.trim());
+  const needed = [];
+  if (settingsIgnored && !lines.includes("!.claude/settings.json")) {
+    needed.push("!.claude/settings.json");
+  }
+  if (scriptIgnored) {
+    if (!lines.includes("!.claude/hooks/")) needed.push("!.claude/hooks/");
+    if (!lines.includes(`!${HOOK_SCRIPT_REL_PATH}`)) needed.push(`!${HOOK_SCRIPT_REL_PATH}`);
+  }
+  if (needed.length === 0) return { gitignoreUpdated: false, addedRules: [] };
+
+  const sep = existing.endsWith("\n") ? "" : "\n";
+  await writeFile(gitignorePath, `${existing}${sep}${needed.join("\n")}\n`);
+  return { gitignoreUpdated: true, addedRules: needed };
 }
 
 export async function installHooksInRepo(repoDir) {
@@ -126,5 +169,11 @@ export async function installHooksInRepo(repoDir) {
 
   settings.hooks = hooks;
   await writeFile(settingsPath, JSON.stringify(settings, null, 2) + "\n");
-  return { scriptPath, settingsPath, events: HOOK_EVENTS.map((e) => e.name) };
+  const ignoreResult = await ensureNotGitIgnored(repoDir);
+  return {
+    scriptPath,
+    settingsPath,
+    events: HOOK_EVENTS.map((e) => e.name),
+    ...ignoreResult,
+  };
 }

@@ -230,17 +230,24 @@ test("relay bridges live PreToolUse, ACP session/request_permission (allow & den
   assert.deepEqual(await done, [0, null]);
 });
 
-test("installHooksInRepo writes secret-free hooks that no-op locally and forward in CLAUDE_CODE_REMOTE", async (t) => {
+test("installHooksInRepo writes secret-free hooks, updates .gitignore when .claude/* is ignored, and forwards in CLAUDE_CODE_REMOTE", async (t) => {
   const { repo } = await makeTempGitRepo(t, "example/demo-app");
+  await writeFile(join(repo, ".gitignore"), ".claude/*\n!.claude/settings.json\n");
   await execFile("mkdir", ["-p", join(repo, ".claude")]);
   await writeFile(join(repo, ".claude/settings.json"), JSON.stringify({ permissions: { allow: ["Read"] } }, null, 2));
 
-  await installHooksInRepo(repo);
-  await installHooksInRepo(repo);
+  const firstInstall = await installHooksInRepo(repo);
+  assert.equal(firstInstall.gitignoreUpdated, true);
+  assert.ok(firstInstall.addedRules.includes("!.claude/hooks/cloud-acp-hook.mjs"));
+
+  const secondInstall = await installHooksInRepo(repo);
+  assert.equal(secondInstall.gitignoreUpdated, false);
 
   const settings = JSON.parse(await readFile(join(repo, ".claude/settings.json"), "utf8"));
   assert.deepEqual(settings.permissions, { allow: ["Read"] });
   assert.equal(settings.hooks.PermissionRequest.length, 1);
+  assert.equal(settings.hooks.UserPromptSubmit.length, 1);
+  assert.equal(settings.hooks.Notification.length, 1);
   assert.equal(settings.hooks.Stop.length, 1);
 
   const scriptPath = join(repo, HOOK_SCRIPT_REL_PATH);

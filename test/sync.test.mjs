@@ -498,7 +498,58 @@ console.log(JSON.stringify({ threadId: "thr_" + args[args.length - 1].split(" ")
   assert.deepEqual(second.results.map((r) => r.action), ["already_open", "already_open", "already_open"]);
 });
 
-test("CLI setup and open --dry-run work cleanly", async (t) => {
+test("ACP session/new exposes Anthropic models and reasoning effort, supports set_config_option, and avoids empty probe files", { timeout: 10_000 }, async (t) => {
+  const { root, repo } = await makeTempGitRepo(t, "example/demo-app");
+  const stateDir = join(root, "state");
+
+  const child = spawn(process.execPath, [cli, "claude"], {
+    env: {
+      ...process.env,
+      CLOUD_ACP_STATE_DIR: stateDir,
+      CLOUD_ACP_CLAUDE_BIN: fixture,
+    },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const done = once(child, "exit");
+  t.after(() => child.kill());
+
+  const connection = acp.client({ name: "cloud-acp-config-test" })
+    .onNotification("session/update", () => {})
+    .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+
+  await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const created = await connection.agent.request("session/new", { cwd: repo, mcpServers: [] });
+  assert.ok(created.sessionId);
+  assert.ok(Array.isArray(created.configOptions));
+
+  const modelOpt = created.configOptions.find((o) => o.category === "model");
+  const effortOpt = created.configOptions.find((o) => o.category === "thought_level");
+  assert.ok(modelOpt && modelOpt.options.some((o) => o.value === "opus") && modelOpt.options.some((o) => o.value === "sonnet"));
+  assert.ok(effortOpt && effortOpt.options.some((o) => o.value === "high") && effortOpt.options.some((o) => o.value === "max"));
+
+  const updatedModel = await connection.agent.request("session/set_config_option", {
+    sessionId: created.sessionId,
+    configId: "model",
+    value: "sonnet",
+  });
+  assert.equal(updatedModel.configOptions.find((o) => o.id === "model").currentValue, "sonnet");
+
+  const updatedEffort = await connection.agent.request("session/set_config_option", {
+    sessionId: created.sessionId,
+    configId: "thought_level",
+    value: "max",
+  });
+  assert.equal(updatedEffort.configOptions.find((o) => o.id === "thought_level").currentValue, "max");
+
+  // Unstarted probe sessions must NOT leave empty JSON files on disk.
+  const files = await readdir(join(stateDir, "claude")).catch(() => []);
+  assert.deepEqual(files.filter((f) => f.endsWith(".json")), []);
+
+  child.stdin.end();
+  assert.deepEqual(await done, [0, null]);
+});
+
+test("CLI setup, setup --install --dry-run, doctor, and open --dry-run work cleanly", async (t) => {
   const { root, repo } = await makeTempGitRepo(t, "example/demo-app");
   const stateDir = join(root, "state");
 
@@ -507,6 +558,15 @@ test("CLI setup and open --dry-run work cleanly", async (t) => {
   });
   assert.match(setup.stdout, /cloud-acp \d+\.\d+\.\d+ setup check/);
   assert.match(setup.stdout, /agent_servers/);
+
+  const setupInstallDry = await execFile(
+    process.execPath,
+    [cli, "setup", "--install", "--dry-run", "--no-funnel", "--no-t3", "--no-skills", "--json"],
+    { env: { ...process.env, CLOUD_ACP_STATE_DIR: stateDir } },
+  );
+  const drySummary = JSON.parse(setupInstallDry.stdout);
+  assert.equal(drySummary.dryRun, true);
+  assert.ok(drySummary.secretFile);
 
   const openDry = await execFile(
     process.execPath,

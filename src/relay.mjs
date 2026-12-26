@@ -136,6 +136,9 @@ function normalizeHookPayload(raw, fallbackEvent = null) {
     isInterrupt: Boolean(input?.is_interrupt),
     permissionSuggestions: Array.isArray(input?.permission_suggestions) ? input.permission_suggestions : null,
     lastAssistantMessage: typeof input?.last_assistant_message === "string" ? input.last_assistant_message : null,
+    prompt: typeof input?.prompt === "string" ? input.prompt : null,
+    notificationType: typeof input?.notification_type === "string" ? input.notification_type : null,
+    title: typeof input?.title === "string" ? input.title : null,
     message: typeof input?.message === "string" ? input.message : null,
   };
 }

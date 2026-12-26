@@ -20,15 +20,30 @@ import {
 } from "./claude-transcript.mjs";
 import { syncGithubCloudSessions } from "./github-watch.mjs";
 import { installHooksInRepo } from "./hooks.mjs";
-import { loaders, providers } from "./providers.mjs";
+import {
+  applyClaudeConfigOption,
+  buildClaudeSessionConfig,
+  loaders,
+  providers,
+} from "./providers.mjs";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
   createRelayServer,
   loadOrCreateRelaySecret,
+  readRelaySecret,
   relaySecretPath,
 } from "./relay.mjs";
 import { Sessions } from "./sessions.mjs";
+import {
+  configureT3CodeProvider,
+  configureTailscaleFunnel,
+  detectTailscaleFunnel,
+  installBundledSkills,
+  installRelayService,
+  runDoctor,
+  uninstallRelayService,
+} from "./setup.mjs";
 import {
   detectT3ClaudeCloudProvider,
   openSessionInT3,
@@ -37,10 +52,12 @@ import {
 } from "./t3-sync.mjs";
 
 const execFile = promisify(execFileCallback);
-const version = "0.3.0";
+const version = "0.4.0";
 const usage = `Usage:
   cloud-acp <codex|claude>                         Run as an ACP agent over stdio
-  cloud-acp relay [--port <n>] [--print-config]    Run the local hook & approval relay server
+  cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
+  cloud-acp doctor [--json]                        Verify CLI, relay, HTTPS tunnel, T3 provider, and repo hooks
+  cloud-acp relay [install|uninstall|status]       Run or manage the background hook & approval relay
   cloud-acp init-hooks [repo_path]                 Install secret-free Claude Cloud hooks into a repo
   cloud-acp open <url|session_id> [options]        Register and open a cloud session in T3 Code
   cloud-acp watch-github [owner/repo] [options]    Open CI/issue cloud sessions from GitHub in T3 Code
@@ -48,7 +65,6 @@ const usage = `Usage:
   cloud-acp register <url|session_id> [options]    Register an existing Claude Cloud session
   cloud-acp list [--cwd <path>] [--json]           List registered Claude Cloud sessions
   cloud-acp sync [options]                         Create/refresh T3 Code threads for cloud sessions
-  cloud-acp setup                                  Check prerequisites and print client setup snippets
   cloud-acp t3-provider                            Print the configured T3 Code Claude Cloud provider ID`;
 
 const stateRoot = () => process.env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
@@ -80,6 +96,11 @@ const BOOLEAN_FLAGS = new Set([
   "register-only",
   "no-watch",
   "print-config",
+  "install",
+  "no-funnel",
+  "no-service",
+  "no-t3",
+  "no-skills",
 ]);
 
 function parseFlags(argv) {
@@ -137,7 +158,9 @@ if (command === "--help" || command === "-h" || !command) {
 } else if (command === "sync") {
   await runSync(rest);
 } else if (command === "setup") {
-  await runSetup();
+  await runSetup(rest);
+} else if (command === "doctor") {
+  await runDoctorCommand(rest);
 } else if (command === "t3-provider") {
   const id = await detectT3ClaudeCloudProvider();
   if (id) console.log(id);
@@ -181,14 +204,51 @@ async function resolveAndUpsert(remoteId, flags, sessions) {
 }
 
 async function runRelay(argv) {
-  const { flags } = parseFlags(argv);
+  const { positionals, flags } = parseFlags(argv);
+  const subcommand = positionals[0];
   const root = stateRoot();
-  const secret = await loadOrCreateRelaySecret(root);
   const host = typeof flags.host === "string" ? flags.host : DEFAULT_RELAY_HOST;
   const port = Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
 
+  if (subcommand === "install") {
+    const result = await installRelayService({ stateRoot: root, port, dryRun: Boolean(flags["dry-run"]) });
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else if (result.servicePath) console.log(`Installed relay service: ${result.servicePath}`);
+    else console.error(result.reason || "Could not install relay service");
+    return;
+  }
+
+  if (subcommand === "uninstall") {
+    const result = await uninstallRelayService();
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else console.log(result.removed ? `Removed relay service: ${result.removed}` : "No relay service removed.");
+    return;
+  }
+
+  if (subcommand === "status") {
+    const secret = await readRelaySecret(root);
+    const base = process.env.CLOUD_ACP_RELAY_URL || `http://${host}:${port}`;
+    try {
+      const res = await fetch(secret ? `${base}/internal/status` : `${base}/health`, {
+        headers: secret ? { "x-cloud-acp-secret": secret } : {},
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const status = await res.json();
+      if (flags.json) console.log(JSON.stringify(status, null, 2));
+      else console.log(`Relay running at ${base} (${status.subscribers ?? 0} watching, ${status.pendingPermissions ?? 0} pending approvals, ${status.sessions?.length ?? 0} recent sessions)`);
+    } catch (error) {
+      if (flags.json) console.log(JSON.stringify({ ok: false, error: error.message }));
+      else console.error(`Relay not reachable at ${base}: ${error.message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  const secret = await loadOrCreateRelaySecret(root);
   if (flags["print-config"]) {
-    const publicUrl = process.env.CLOUD_ACP_HOOK_URL || "<your-https-tunnel-url>";
+    const funnel = await detectTailscaleFunnel();
+    const publicUrl = process.env.CLOUD_ACP_HOOK_URL || (funnel.active ? funnel.url : "<your-https-tunnel-url>");
     console.log(`Relay listen:  http://${host}:${port}`);
     console.log(`Secret file:   ${relaySecretPath(root)}`);
     console.log("\nClaude Cloud Environment variables (claude.ai/code -> Environment settings):");
@@ -219,18 +279,23 @@ async function runInitHooks(argv) {
   const root = stateRoot();
   const secret = await loadOrCreateRelaySecret(root);
   const result = await installHooksInRepo(targetDir);
+  const funnel = await detectTailscaleFunnel();
+  const publicUrl = process.env.CLOUD_ACP_HOOK_URL || (funnel.active ? funnel.url : "<your-https-relay-url>");
 
   if (flags.json) {
-    console.log(JSON.stringify({ ...result, secretFile: relaySecretPath(root) }, null, 2));
+    console.log(JSON.stringify({ ...result, secretFile: relaySecretPath(root), publicUrl }, null, 2));
     return;
   }
   console.log(`Installed cloud-acp hooks in ${targetDir}:`);
   console.log(`  script:   ${result.scriptPath}`);
   console.log(`  settings: ${result.settingsPath}`);
   console.log(`  events:   ${result.events.join(", ")}`);
+  if (result.gitignoreUpdated) {
+    console.log(`  gitignore: unignored ${result.addedRules.join(", ")}`);
+  }
   console.log("\nThese files contain no secrets or URLs and no-op locally (CLAUDE_CODE_REMOTE != true).");
   console.log("Set these in your Claude Cloud Environment variables (claude.ai/code):");
-  console.log(`  CLOUD_ACP_HOOK_URL=<your-https-relay-url>`);
+  console.log(`  CLOUD_ACP_HOOK_URL=${publicUrl}`);
   console.log(`  CLOUD_ACP_HOOK_SECRET=${secret}`);
 }
 
@@ -461,7 +526,81 @@ async function probeBinary(bin, args = ["--version"]) {
   }
 }
 
-async function runSetup() {
+async function runDoctorCommand(argv) {
+  const { flags } = parseFlags(argv);
+  const report = await runDoctor({
+    cwd: typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd(),
+    stateRoot: stateRoot(),
+    port: Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT),
+  });
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`cloud-acp ${version} doctor\n`);
+    for (const check of report.checks) {
+      console.log(`  [${check.ok ? "ok" : "!!"}] ${check.name.padEnd(13)} ${check.detail}`);
+    }
+    if (report.prunedEmptySessions > 0) {
+      console.log(`\nCleaned up ${report.prunedEmptySessions} empty session probe file(s).`);
+    }
+  }
+  if (!report.ok) process.exitCode = 1;
+}
+
+async function runSetup(argv = []) {
+  const { flags } = parseFlags(argv);
+  const root = stateRoot();
+  const port = Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
+
+  if (flags.install) {
+    const dryRun = Boolean(flags["dry-run"]);
+    const secret = await loadOrCreateRelaySecret(root);
+    const service = flags["no-service"]
+      ? { skipped: true }
+      : await installRelayService({ stateRoot: root, port, dryRun });
+    const funnel = flags["no-funnel"] || dryRun
+      ? await detectTailscaleFunnel()
+      : await configureTailscaleFunnel({ relayPort: port }).catch((error) => ({ configured: false, error: error.message }));
+    const t3 = flags["no-t3"]
+      ? { skipped: true }
+      : await configureT3CodeProvider({ relayPort: port, dryRun });
+    const skills = flags["no-skills"]
+      ? { skipped: true }
+      : await installBundledSkills({ force: Boolean(flags.force), dryRun });
+    const sessions = new Sessions(join(root, "claude"));
+    const pruned = dryRun ? 0 : await sessions.pruneEmpty();
+
+    const summary = {
+      version,
+      dryRun,
+      secretFile: relaySecretPath(root),
+      service,
+      funnel,
+      t3,
+      skills,
+      prunedEmptySessions: pruned,
+      publicUrl: process.env.CLOUD_ACP_HOOK_URL || (funnel?.active ? funnel.url : null),
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+
+    console.log(`cloud-acp ${version} automated setup${dryRun ? " (dry-run)" : ""}\n`);
+    console.log(`  relay secret:   ${relaySecretPath(root)}`);
+    console.log(`  relay service:  ${service.skipped ? "skipped" : (service.servicePath || service.reason || "unavailable")}`);
+    console.log(`  HTTPS funnel:   ${summary.publicUrl || "not active (run `tailscale funnel --bg --https=10000 http://127.0.0.1:" + port + "` or `cloudflared tunnel --url http://127.0.0.1:" + port + "`)"}`);
+    console.log(`  T3 provider:    ${t3.skipped ? "skipped" : (t3.providerId ? `${t3.providerId} (${t3.settingsPath})` : t3.reason)}`);
+    console.log(`  agent skills:   ${skills.skipped ? "skipped" : `${skills.installed.length} installed, ${skills.skipped.length} kept`}`);
+    if (pruned > 0) console.log(`  pruned probes:  ${pruned}`);
+
+    console.log("\nFinal step (once per Claude Cloud Environment at https://claude.ai/code -> Environment settings):");
+    console.log(`  CLOUD_ACP_HOOK_URL=${summary.publicUrl || "<your-https-tunnel-url>"}`);
+    console.log(`  CLOUD_ACP_HOOK_SECRET=${secret}`);
+    console.log("\nThen run `cloud-acp init-hooks` inside any git repo and commit/push the secret-free hook files.");
+    return;
+  }
+
   const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const codexBin = process.env.CLOUD_ACP_CODEX_BIN || "codex";
   const t3Bin = process.env.CLOUD_ACP_T3_BIN || "t3";
@@ -483,6 +622,7 @@ async function runSetup() {
   console.log(`  t3 CLI:      ${t3Ver.ok ? t3Ver.output : "not installed (optional, for `cloud-acp open/sync/watch-github`)"}`);
   console.log(`  gh CLI:      ${ghVer.ok ? ghVer.output : "not installed (optional, for `cloud-acp watch-github`)"}`);
   console.log(`  T3 provider: ${t3Provider || "not configured yet"}\n`);
+  console.log("Run `cloud-acp setup --install` to automatically configure the relay service, Tailscale Funnel, T3 Code provider, and agent skills.\n");
 
   console.log("T3 Code (Settings -> Providers -> Add provider -> Show more -> Local ACP command):");
   console.log(`  Executable: ${process.execPath}`);
@@ -526,8 +666,11 @@ async function serve(provider) {
       authMethods: [],
     }))
     .onRequest("session/new", async ({ params }) => {
-      const { sessionId } = await sessions.create(validateWorkspace(params));
-      return { sessionId };
+      const session = await sessions.create(validateWorkspace(params));
+      return {
+        sessionId: session.sessionId,
+        ...(provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {}),
+      };
     })
     .onRequest("session/list", async ({ params }) => {
       const cwd = params.cwd ? validateWorkspace(params) : undefined;
@@ -547,13 +690,26 @@ async function serve(provider) {
         emitUpdate,
         env: process.env,
       });
-      return {};
+      return provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {};
     })
     .onRequest("session/resume", async ({ params }) => {
       const cwd = validateWorkspace(params);
       const session = await getSession(params.sessionId);
       if (cwd !== session.cwd) throw acp.RequestError.invalidParams(undefined, "Session belongs to a different workspace");
-      return {};
+      return provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {};
+    })
+    .onRequest("session/set_config_option", async ({ params }) => {
+      if (provider !== "claude") {
+        throw acp.RequestError.invalidParams(undefined, "This provider does not expose session config options");
+      }
+      const session = await getSession(params.sessionId);
+      try {
+        const updated = applyClaudeConfigOption(session, params.configId, params.value, process.env);
+        await sessions.save(session);
+        return { configOptions: updated.configOptions };
+      } catch (error) {
+        throw acp.RequestError.invalidParams(undefined, error.message);
+      }
     })
     .onRequest("session/prompt", async ({ params, client }) => {
       const { sessionId, prompt } = params;

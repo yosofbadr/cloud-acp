@@ -17,15 +17,29 @@ Cloud coding sessions keep running when your laptop sleeps and offload heavy tes
 
 ## Quick start
 
-```sh
-# Install globally (or run from a local checkout with `npm ci`)
-npm install -g cloud-acp
+### Option A — Let T3 Code set it up for you (easiest)
 
-# Check prerequisites and print client config snippets
-cloud-acp setup
+Open a thread in **T3 Code** and tell your agent:
+
+> Set up `https://github.com/yosofbadr/cloud-acp` for me (follow its `skills/setup-cloud-acp/SKILL.md`).
+
+Or install and run the one-command installer yourself:
+
+```sh
+npm install -g cloud-acp
+cloud-acp setup --install
+cloud-acp doctor
 ```
 
-### T3 Code
+`cloud-acp setup --install` automatically:
+1. Installs and starts the local hook & approval relay (`launchd` on macOS, `systemd --user` on Linux).
+2. Enables Tailscale Funnel on port `10000` if Tailscale Funnel is available (or prints the 1-line `cloudflared` command).
+3. Registers **Claude Cloud** in T3 Code (`~/.t3/userdata/settings.json`) with Anthropic models (`Claude Opus`, `Claude Sonnet`, `Claude Haiku`) and reasoning effort (`Low`–`Max`) right in T3 Code's model picker.
+4. Installs the bundled `claude-cloud` skill so T3 Code agents delegate cloud work via native `delegate_task` child threads with automatic parent wakeup.
+
+Then paste the two printed env vars (`CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET`) once into `https://claude.ai/code` -> **Environment settings**, and run `cloud-acp init-hooks` inside any repo where you want `<1s` streaming and native Allow/Deny cards.
+
+### Manual setup — T3 Code
 
 1. Open **Settings → Providers → Add provider → Show more → Local ACP command**.
 2. Set:
@@ -35,6 +49,12 @@ cloud-acp setup
 3. Repeat with `codex` as the final argument if you also want **Codex Cloud**.
 
 > If T3 Code runs as a background service with a minimal `PATH`, add `CLOUD_ACP_CLAUDE_BIN` (for example `/Users/user/.local/bin/claude`) in the provider's environment variables.
+
+### Model & reasoning effort picker
+
+`cloud-acp claude` advertises Anthropic models (`opus`, `sonnet`, `haiku`, plus any custom IDs in `CLOUD_ACP_CLAUDE_MODELS`) and reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) over standard ACP `configOptions`. In T3 Code, pick **Claude Cloud** in the model picker, select your Anthropic model and effort level, and `cloud-acp` passes `--model` and `--effort` straight to `claude --cloud`.
+
+*(Note: T3 Code's "Run on" machine selector lists linked T3 remote servers, so third-party ACP adapters appear in the model/provider picker rather than "Run on".)*
 
 ### Zed
 
@@ -145,7 +165,7 @@ Temporary `--shared` clones and temporary `~/.claude/projects` transcript files 
 | `CLOUD_ACP_WAIT_REPLY` | `1` | Set to `0` to return immediately after queuing follow-ups instead of polling |
 | `CLOUD_ACP_FULL_PROMPT` | `0` | Set to `1` to display long initial cloud briefs verbatim instead of compacting to 4 lines |
 | `CLOUD_ACP_AUTO_BRANCH` | `0` | Set to `1` to start each new Claude Cloud session on its own isolated `claude/acp-*` branch (ideal for parallel `delegate_task` runs) |
-| `CLOUD_ACP_CLAUDE_MODEL` / `CLOUD_ACP_CLAUDE_EFFORT` | CLI defaults | Optional `--model` and `--effort` passed when launching new Claude Cloud sessions |
+| `CLOUD_ACP_CLAUDE_MODEL` / `CLOUD_ACP_CLAUDE_EFFORT` / `CLOUD_ACP_CLAUDE_MODELS` | `opus` / `high` / `opus,sonnet,haiku` | Default model/effort and optional comma-separated `id=Label` list for the ACP model picker |
 | `CLOUD_ACP_RELAY_URL` / `CLOUD_ACP_RELAY_PORT` / `CLOUD_ACP_HOOK_SECRET` | `http://127.0.0.1:47891` / `~/.cloud-acp/relay-secret` | Local hook & approval relay address and Bearer token |
 | `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `t3` / `gh` | Override CLI binary paths |
 | `CLOUD_ACP_T3_PROVIDER` | auto-detected | Override the T3 Code provider instance ID |
