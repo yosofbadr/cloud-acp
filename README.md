@@ -35,6 +35,10 @@ For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/
 - **Answer approvals in your thread:** with hooks installed, permission prompts from the cloud VM pop up as normal Allow/Deny cards in T3 Code instead of sitting unseen on `claude.ai/code`.
 - **Open CI runs:** run `cloud-acp watch-github owner/repo --failures-only` to open failed CI cloud sessions straight in T3 Code. See [all commands](docs/cli.md).
 
+| Same session in T3 Code | Running on `claude.ai/code` |
+| --- | --- |
+| ![Real Claude Cloud session opened inside T3 Code](docs/images/t3-cloud-session.webp) | ![The exact same session running on claude.ai/code](docs/images/claude-web-session.webp) |
+
 ![Claude Cloud and Codex Cloud in T3 Code's model picker with effort levels](docs/images/model-picker.webp)
 
 ## Good to know
