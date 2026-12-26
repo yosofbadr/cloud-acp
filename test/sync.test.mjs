@@ -158,11 +158,109 @@ test("materializeTranscriptImages extracts Read/MCP images locally and strips ra
   assert.equal(readResult.images.length, 1);
   assert.equal(readResult.images[0].data, undefined);
   assert.equal(readResult.images[0].localPath, readCall.localImagePath);
+  assert.equal(mcpResult.images.length, 1);
   assert.equal(mcpResult.images[0].data, undefined);
   assert.ok(assistant.text.includes(`![home](${readCall.localImagePath})`));
 
   const diskBytes = await readFile(readCall.localImagePath);
   assert.equal(diskBytes.toString("base64"), TINY_PNG_BASE64);
+});
+
+test("materializeTranscriptImages follows Bash mv/cp renames and SendUserFile references", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cloud-acp-alias-media-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const sample = [
+    JSON.stringify({ type: "user", uuid: "u1", message: { role: "user", content: "Compare before and after" } }),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a1",
+      message: {
+        role: "assistant",
+        model: "claude-opus-5-6",
+        content: [
+          { type: "tool_use", id: "toolu_r1", name: "Read", input: { file_path: "/tmp/work/shots/zz-before.png" } },
+          { type: "tool_use", id: "toolu_r2", name: "Read", input: { file_path: "/tmp/work/shots/zz-after.png" } },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u2",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_r1", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: TINY_PNG_BASE64 } }] },
+          { type: "tool_result", tool_use_id: "toolu_r2", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: TINY_PNG_BASE64 } }] },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a2",
+      message: {
+        role: "assistant",
+        model: "claude-opus-5-6",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_mv",
+            name: "Bash",
+            input: { command: "S=/tmp/work/shots; cd $S && mv zz-before.png card-before.png && cp zz-after.png \"$S/card-after.png\"" },
+          },
+          {
+            type: "tool_use",
+            id: "toolu_send",
+            name: "SendUserFile",
+            input: { files: ["/tmp/work/shots/card-before.png", "/tmp/work/shots/card-after.png"] },
+          },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u3",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_mv", content: "" },
+          { type: "tool_result", tool_use_id: "toolu_send", content: "2 files delivered to user." },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a3",
+      message: {
+        role: "assistant",
+        model: "claude-opus-5-6",
+        content: [
+          {
+            type: "text",
+            text: "![Before](/tmp/work/shots/card-before.png)\n![After](file:///tmp/work/shots/card-after.png)",
+          },
+        ],
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parseClaudeTranscript(sample);
+  const transcript = await materializeTranscriptImages(
+    { remoteId: "session_01AliasTest", events: parsed.events },
+    join(root, "media"),
+  );
+
+  const beforeCall = transcript.events.find((e) => e.toolCallId === "toolu_r1" && e.kind === "tool_call");
+  const afterCall = transcript.events.find((e) => e.toolCallId === "toolu_r2" && e.kind === "tool_call");
+  const sendResult = transcript.events.find((e) => e.toolCallId === "toolu_send" && e.kind === "tool_result");
+  const assistant = transcript.events.find((e) => e.kind === "assistant");
+
+  assert.ok(beforeCall.localImagePath);
+  assert.ok(afterCall.localImagePath);
+  assert.equal(sendResult.images.length, 2);
+  assert.equal(sendResult.images[0].localPath, beforeCall.localImagePath);
+  assert.equal(sendResult.images[1].localPath, afterCall.localImagePath);
+  assert.equal(assistant.text, `![Before](${beforeCall.localImagePath})\n![After](${afterCall.localImagePath})`);
 });
 
 test("extractClaudeSessionId, extractAllClaudeSessionIds, parseRepoSlug, and compact prompt formatting", () => {

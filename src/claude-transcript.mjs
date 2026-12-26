@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { rmSync, rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { getCloudSession, getCloudSessionTranscript } from "./claude-cloud-client.mjs";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
@@ -598,17 +598,213 @@ function sanitizeSegment(value, fallback) {
   return cleaned || fallback;
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const IMAGE_FILE_EXT_PATTERN = /\.(?:png|jpe?g|webp|gif)$/i;
+
+function splitShellSegments(command) {
+  const segments = [];
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      current += ch;
+      if (ch === "\\" && quote === "\"" && i + 1 < command.length) {
+        current += command[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      current += ch;
+    } else if (ch === "\n" || ch === ";") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+    } else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      i += 1;
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function tokenizeShellSegment(segment) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let hasToken = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === "\\" && quote === "\"" && i + 1 < segment.length) {
+        current += segment[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      hasToken = true;
+      current += ch === "'" ? "\0SQ:" : "";
+      if (ch === "'") {
+        // Track single-quoted spans verbatim without var expansion.
+        let lit = "";
+        i += 1;
+        while (i < segment.length && segment[i] !== "'") {
+          lit += segment[i];
+          i += 1;
+        }
+        quote = null;
+        current = current.slice(0, -4) + "\0LIT" + lit + "\0END";
+      }
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+    } else {
+      hasToken = true;
+      current += ch;
+    }
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function expandShellToken(token, vars) {
+  let out = "";
+  let pos = 0;
+  while (pos < token.length) {
+    const litStart = token.indexOf("\0LIT", pos);
+    const chunk = litStart === -1 ? token.slice(pos) : token.slice(pos, litStart);
+    out += chunk.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b) => {
+      const name = a || b;
+      return Object.hasOwn(vars, name) ? vars[name] : m;
+    });
+    if (litStart === -1) break;
+    const litEnd = token.indexOf("\0END", litStart + 4);
+    if (litEnd === -1) {
+      out += token.slice(litStart + 4);
+      break;
+    }
+    out += token.slice(litStart + 4, litEnd);
+    pos = litEnd + 4;
+  }
+  return out;
+}
+
+function normalizeRemotePosixPath(p) {
+  return String(p || "").replace(/^file:\/\//i, "").replace(/\/+/g, "/");
+}
+
+function lookupMaterializedImage(rawPath, currentDir, remoteToLocal) {
+  const expanded = normalizeRemotePosixPath(rawPath);
+  if (expanded.startsWith("/")) {
+    const resolved = posix.normalize(expanded);
+    const hit = remoteToLocal.get(resolved) ?? remoteToLocal.get(expanded);
+    return hit ? { localPath: hit, remoteDir: posix.dirname(resolved), remoteBase: posix.basename(resolved) } : null;
+  }
+  if (currentDir) {
+    const resolved = posix.resolve(currentDir, expanded);
+    const hit = remoteToLocal.get(resolved);
+    if (hit) return { localPath: hit, remoteDir: posix.dirname(resolved), remoteBase: posix.basename(resolved) };
+  }
+  // If `cd` wasn't captured, match a unique materialized image with the same basename.
+  const targetBase = posix.basename(expanded);
+  let match = null;
+  for (const [remotePath, localPath] of remoteToLocal.entries()) {
+    if (posix.basename(remotePath) === targetBase) {
+      if (match) return null;
+      match = { localPath, remoteDir: posix.dirname(remotePath), remoteBase: targetBase };
+    }
+  }
+  return match;
+}
+
+// Cloud agents frequently Read a temp screenshot (e.g. zz-before.png) and then rename or copy
+// it via Bash (`mv zz-before.png card-before.png`) before embedding the renamed path in Markdown.
+function propagateShellImageAliases(events, remoteToLocal) {
+  if (remoteToLocal.size === 0) return;
+  for (const event of events) {
+    if (event.kind !== "tool_call") continue;
+    if (event.name !== "Bash" && event.name !== "Shell") continue;
+    if (typeof event.input?.command !== "string" || !/\b(?:mv|cp)\b/.test(event.input.command)) continue;
+
+    const vars = {};
+    let currentDir = null;
+    for (const segment of splitShellSegments(event.input.command)) {
+      const rawTokens = tokenizeShellSegment(segment);
+      if (rawTokens.length === 0) continue;
+
+      let idx = 0;
+      if (rawTokens[idx] === "export") idx += 1;
+      while (idx < rawTokens.length) {
+        const assign = rawTokens[idx].match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+        if (!assign) break;
+        vars[assign[1]] = expandShellToken(assign[2], vars);
+        idx += 1;
+      }
+      if (idx >= rawTokens.length) continue;
+
+      const cmd = expandShellToken(rawTokens[idx], vars);
+      const rest = rawTokens.slice(idx + 1).map((tok) => expandShellToken(tok, vars));
+
+      if (cmd === "cd" && rest[0]) {
+        const target = normalizeRemotePosixPath(rest[0]);
+        if (target.startsWith("/")) currentDir = posix.normalize(target);
+        else if (currentDir) currentDir = posix.resolve(currentDir, target);
+        continue;
+      }
+
+      if (cmd !== "mv" && cmd !== "cp") continue;
+      const operands = [];
+      let endFlags = false;
+      for (const arg of rest) {
+        if (!endFlags && arg === "--") {
+          endFlags = true;
+          continue;
+        }
+        if (!endFlags && arg.startsWith("-") && arg.length > 1) continue;
+        operands.push(arg);
+      }
+      if (operands.length < 2) continue;
+
+      const dstRaw = normalizeRemotePosixPath(operands.at(-1));
+      const sources = operands.slice(0, -1);
+      const multiTarget = sources.length > 1 || dstRaw.endsWith("/") || !IMAGE_FILE_EXT_PATTERN.test(dstRaw);
+
+      for (const srcRaw of sources) {
+        const found = lookupMaterializedImage(srcRaw, currentDir, remoteToLocal);
+        if (!found) continue;
+        const baseDir = currentDir || found.remoteDir;
+        const resolvedDst = dstRaw.startsWith("/")
+          ? posix.normalize(dstRaw)
+          : posix.resolve(baseDir, dstRaw);
+        const finalDst = multiTarget
+          ? posix.join(resolvedDst, found.remoteBase)
+          : resolvedDst;
+        remoteToLocal.set(finalDst, found.localPath);
+      }
+    }
+  }
 }
 
 function rewriteMarkdownImagePaths(text, remoteToLocal) {
-  let updated = text;
-  for (const [remotePath, localPath] of remoteToLocal.entries()) {
-    const pattern = new RegExp(`(!\\[[^\\]]*\\]\\()${escapeRegExp(remotePath)}(\\))`, "g");
-    updated = updated.replace(pattern, `$1${localPath}$2`);
-  }
-  return updated;
+  return text.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt, rawTarget) => {
+    const trimmed = rawTarget.trim().replace(/^<(.+)>$/, "$1").trim();
+    const cleaned = normalizeRemotePosixPath(trimmed);
+    const localPath = remoteToLocal.get(cleaned) ?? remoteToLocal.get(posix.normalize(cleaned));
+    return localPath ? `![${alt}](${localPath})` : full;
+  });
 }
 
 // Cloud VM image paths (such as /tmp screenshots) do not exist locally, so write
@@ -673,7 +869,7 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
         call.localImagePath = firstLocal;
       }
       if (remotePath && firstLocal) {
-        remoteToLocal.set(remotePath, firstLocal);
+        remoteToLocal.set(normalizeRemotePosixPath(remotePath), firstLocal);
       }
     } else {
       delete event.images;
@@ -681,8 +877,32 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
   }
 
   if (remoteToLocal.size > 0) {
+    propagateShellImageAliases(transcript.events, remoteToLocal);
+
+    const resultsByCallId = new Map();
     for (const event of transcript.events) {
-      if (event.kind === "assistant" && typeof event.text === "string") {
+      if (event.kind === "tool_result" && event.toolCallId) {
+        resultsByCallId.set(event.toolCallId, event);
+      }
+    }
+
+    for (const event of transcript.events) {
+      if (event.kind === "tool_call" && event.name === "SendUserFile" && Array.isArray(event.input?.files)) {
+        const result = resultsByCallId.get(event.toolCallId);
+        const attached = [];
+        for (const remoteFile of event.input.files) {
+          if (typeof remoteFile !== "string") continue;
+          const cleaned = normalizeRemotePosixPath(remoteFile);
+          const localPath = remoteToLocal.get(cleaned) ?? remoteToLocal.get(posix.normalize(cleaned));
+          if (!localPath) continue;
+          const ext = localPath.slice(localPath.lastIndexOf(".")).toLowerCase();
+          const mimeType = Object.entries(IMAGE_MIME_EXTENSIONS).find(([, e]) => e === ext)?.[0] || "image/png";
+          attached.push({ mimeType, localPath, remotePath: remoteFile });
+        }
+        if (result && attached.length > 0 && (!Array.isArray(result.images) || result.images.length === 0)) {
+          result.images = attached;
+        }
+      } else if (event.kind === "assistant" && typeof event.text === "string") {
         event.text = rewriteMarkdownImagePaths(event.text, remoteToLocal);
       }
     }
