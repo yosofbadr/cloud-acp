@@ -1,6 +1,10 @@
+<img src="https://raw.githubusercontent.com/yosofbadr/cloud-acp/main/docs/images/icon.svg" width="96" alt="cloud-acp logo">
+
 # cloud-acp
 
 Run Claude Code Cloud and Codex Cloud sessions inside [T3 Code](https://t3.codes), Zed or any other [ACP](https://agentclientprotocol.com) client. Start cloud tasks from the model picker, watch live progress and screenshots, answer approval cards in your thread, and let parent threads wake up automatically when a cloud session finishes.
+
+![Claude Cloud session running inside T3 Code with live approvals and model picker](docs/images/hero.webp)
 
 ## Install
 
