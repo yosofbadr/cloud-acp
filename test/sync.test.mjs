@@ -505,7 +505,7 @@ test("CLI setup and open --dry-run work cleanly", async (t) => {
   const setup = await execFile(process.execPath, [cli, "setup"], {
     env: { ...process.env, CLOUD_ACP_STATE_DIR: stateDir },
   });
-  assert.match(setup.stdout, /cloud-acp 0\.2\.0 setup check/);
+  assert.match(setup.stdout, /cloud-acp \d+\.\d+\.\d+ setup check/);
   assert.match(setup.stdout, /agent_servers/);
 
   const openDry = await execFile(

@@ -1,13 +1,29 @@
-import { spawn } from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { stripVTControlCharacters } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import {
   claudeLink,
   claudeSessionIdPattern,
   emitTranscriptEvents,
   fetchClaudeTranscript,
   isGitRepoWithOrigin,
+  readGitOriginSlug,
+  summarizeToolTitle,
+  toolKindForName,
 } from "./claude-transcript.mjs";
+import {
+  DEFAULT_RELAY_HOST,
+  DEFAULT_RELAY_PORT,
+  connectRelayClient,
+  defaultRelayStateRoot,
+  readRelaySecret,
+} from "./relay.mjs";
+
+const execFile = promisify(execFileCallback);
 
 async function run(command, args, turn, onLine, { input, timeout, interrupt = "SIGINT" } = {}) {
   turn.signal.throwIfAborted();
@@ -186,11 +202,84 @@ function computeEventDelta(events, session, resetCursor) {
   };
 }
 
+function sleepInterruptible(ms, signal) {
+  let wakeFn = null;
+  const promise = new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(signal.reason ?? new Error("Aborted"));
+    };
+    wakeFn = finish;
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  return { promise, wake: () => wakeFn?.() };
+}
+
+function summarizeHookToolResponse(response, errorText) {
+  if (typeof errorText === "string" && errorText.trim()) return errorText.trim().slice(0, 8000);
+  if (typeof response === "string") return response.trim().slice(0, 8000);
+  if (response && typeof response === "object") {
+    if (typeof response.stdout === "string" || typeof response.stderr === "string") {
+      const combined = [response.stdout, response.stderr].filter(Boolean).join("\n").trim();
+      if (combined) return combined.slice(0, 8000);
+    }
+    if (typeof response.text === "string" && response.text.trim()) {
+      return response.text.trim().slice(0, 8000);
+    }
+    try {
+      return JSON.stringify(response).slice(0, 4000);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+async function openRelaySubscription(turn, env, handlers) {
+  if (env.CLOUD_ACP_DISABLE_RELAY === "1") return null;
+  const stateRoot = defaultRelayStateRoot(env);
+  const secret = await readRelaySecret(stateRoot, env);
+  if (!secret) return null;
+  const port = Number(env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
+  const relayUrl = env.CLOUD_ACP_RELAY_URL || `http://${DEFAULT_RELAY_HOST}:${port}`;
+  const repo = turn.session.repo || (await readGitOriginSlug(turn.cwd).catch(() => null));
+  return connectRelayClient({
+    relayUrl,
+    secret,
+    match: {
+      repo: repo || undefined,
+      branch: turn.session.branch || undefined,
+      vmSessionId: turn.session.vmSessionId || undefined,
+      remoteId: turn.remoteId || undefined,
+    },
+    onEvent: handlers.onEvent,
+    onPermissionRequest: handlers.onPermissionRequest,
+    signal: turn.signal,
+  });
+}
+
 async function fetchAndEmitDelta(turn, env, {
   resetCursor = false,
   headerVerb = null,
   emitEmptyNote = false,
   suppressUserPrompt,
+  skipToolCallIds,
+  skipToolResultIds,
 } = {}) {
   const binary = env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const transcript = await fetchClaudeTranscript({
@@ -215,13 +304,17 @@ async function fetchAndEmitDelta(turn, env, {
       suppressUserPrompt,
       fullPrompt: env.CLOUD_ACP_FULL_PROMPT === "1",
       allEvents: transcript.events,
+      skipToolCallIds,
+      skipToolResultIds,
     });
   } else if (emitEmptyNote) {
     await turn.emit(`No new events in Claude Cloud yet. ${claudeLink(turn.remoteId)}`);
   }
 
   await turn.updateSession?.({
+    repo: transcript.repo ?? turn.session.repo,
     branch: transcript.branch ?? turn.session.branch,
+    vmSessionId: transcript.vmSessionId ?? turn.session.vmSessionId,
     title: turn.session.title || transcript.title,
     syncedEventCount: transcript.events.length,
     syncedEventKeys: nextKeys,
@@ -237,7 +330,8 @@ async function watchClaudeUntilDone(turn, env, {
   resetCursor = false,
   suppressUserPrompt,
 } = {}) {
-  const pollMs = Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50);
+  const basePollMs = Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50);
+  const hookPollMs = Math.max(Number(env.CLOUD_ACP_HOOK_POLL_MS || 60_000), basePollMs);
   const deadline = Date.now() + Math.min(Math.max(maxMinutes, 0.05), 60) * 60_000;
   let emittedHeader = !headerVerb;
   let stableCompletePolls = 0;
@@ -246,45 +340,193 @@ async function watchClaudeUntilDone(turn, env, {
   let sawNewEvent = !requireNewEvent;
   let firstPoll = true;
 
-  while (true) {
-    turn.signal.throwIfAborted();
-    try {
-      const { transcript, delta } = await fetchAndEmitDelta(turn, env, {
-        resetCursor: firstPoll && resetCursor,
-        headerVerb: emittedHeader ? null : headerVerb,
-        emitEmptyNote: false,
-        suppressUserPrompt: promptSuppressed ? undefined : suppressUserPrompt,
-      });
-      firstPoll = false;
-      emittedHeader = true;
-      consecutiveErrors = 0;
-      if (delta.length > 0) sawNewEvent = true;
-      if (delta.some((event) => event.kind === "user")) promptSuppressed = true;
+  const hookEmittedCalls = new Set();
+  const hookCompletedCalls = new Set();
+  let lastHookEventAt = 0;
+  let stopHookEvent = null;
+  let activeSleep = null;
+  let activePermissionCount = 0;
 
-      const hasEnoughEvents = sawNewEvent && transcript.events.length > 0;
-      const readyToFinish = hasEnoughEvents && transcript.turnComplete;
+  const relay = await openRelaySubscription(turn, env, {
+    onEvent: async (event) => {
+      if (turn.signal.aborted) return;
+      lastHookEventAt = Date.now();
+      sawNewEvent = true;
 
-      if (readyToFinish && (transcript.hasStopMarker || (delta.length === 0 && stableCompletePolls >= 1))) {
-        return { settled: true, transcript };
+      if (event.vmSessionId && event.vmSessionId !== turn.session.vmSessionId) {
+        await turn.updateSession?.({
+          vmSessionId: event.vmSessionId,
+          repo: event.repo ?? turn.session.repo,
+          branch: event.branch ?? turn.session.branch,
+        });
+        await relay?.updateMatch({
+          vmSessionId: event.vmSessionId,
+          repo: event.repo ?? turn.session.repo,
+          branch: event.branch ?? turn.session.branch,
+        });
       }
-      if (readyToFinish) {
-        stableCompletePolls = delta.length === 0 ? stableCompletePolls + 1 : 0;
-        if (transcript.hasStopMarker) return { settled: true, transcript };
-      } else {
-        stableCompletePolls = 0;
-      }
-    } catch (error) {
-      if (turn.signal.aborted) throw error;
-      consecutiveErrors += 1;
-      // Newly created cloud VMs can take a few seconds before teleport sees them.
-      if (consecutiveErrors >= 3 || Date.now() >= deadline) throw error;
-    }
 
-    if (Date.now() >= deadline) {
-      await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(turn.remoteId)}`);
-      return { settled: false };
+      if (event.hookEvent === "PreToolUse" && event.toolUseId && event.toolName) {
+        if (!hookEmittedCalls.has(event.toolUseId)) {
+          hookEmittedCalls.add(event.toolUseId);
+          await turn.emitUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: event.toolUseId,
+            title: summarizeToolTitle(event.toolName, event.toolInput),
+            name: event.toolName,
+            kind: toolKindForName(event.toolName),
+            status: "in_progress",
+            rawInput: event.toolInput ?? {},
+          });
+        }
+      } else if ((event.hookEvent === "PostToolUse" || event.hookEvent === "PostToolUseFailure") && event.toolUseId) {
+        hookCompletedCalls.add(event.toolUseId);
+        const text = summarizeHookToolResponse(event.toolResponse, event.toolError);
+        await turn.emitUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: event.toolUseId,
+          status: event.hookEvent === "PostToolUseFailure" ? "failed" : "completed",
+          content: text ? [{ type: "content", content: { type: "text", text } }] : [],
+        });
+      } else if (event.hookEvent === "Stop") {
+        stopHookEvent = event;
+        activeSleep?.wake();
+      }
+    },
+    onPermissionRequest: async (req) => {
+      if (turn.signal.aborted) return;
+      lastHookEventAt = Date.now();
+      sawNewEvent = true;
+
+      if (!turn.requestPermission) {
+        await relay?.decide(req.requestId, "fallback");
+        return;
+      }
+
+      activePermissionCount += 1;
+      try {
+        const toolCallId = req.toolUseId || `perm_${req.requestId}`;
+        const toolName = req.toolName || "Tool";
+        const toolInput = req.toolInput ?? {};
+        if (!hookEmittedCalls.has(toolCallId)) {
+          hookEmittedCalls.add(toolCallId);
+          await turn.emitUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId,
+            title: summarizeToolTitle(toolName, toolInput),
+            name: toolName,
+            kind: toolKindForName(toolName),
+            status: "pending",
+            rawInput: toolInput,
+          });
+        }
+
+        const response = await turn.requestPermission({
+          toolCall: {
+            toolCallId,
+            title: summarizeToolTitle(toolName, toolInput),
+            name: toolName,
+            kind: toolKindForName(toolName),
+            status: "pending",
+            rawInput: toolInput,
+          },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+          ],
+        });
+
+        const outcome = response?.outcome;
+        if (outcome?.outcome === "selected" && outcome.optionId === "allow_once") {
+          await relay?.decide(req.requestId, "allow");
+        } else if (outcome?.outcome === "selected" && outcome.optionId === "allow_always") {
+          await relay?.decide(req.requestId, "allow", {
+            updatedPermissions: req.permissionSuggestions ?? undefined,
+          });
+        } else if (outcome?.outcome === "selected" && outcome.optionId === "reject_once") {
+          await relay?.decide(req.requestId, "deny", { message: "Denied by user in ACP client." });
+        } else {
+          await relay?.decide(req.requestId, "fallback");
+        }
+      } catch {
+        await relay?.decide(req.requestId, "fallback");
+      } finally {
+        activePermissionCount = Math.max(0, activePermissionCount - 1);
+      }
+    },
+  });
+
+  try {
+    while (true) {
+      turn.signal.throwIfAborted();
+      const stoppedBeforePoll = Boolean(stopHookEvent);
+      try {
+        const { transcript, delta } = await fetchAndEmitDelta(turn, env, {
+          resetCursor: firstPoll && resetCursor,
+          headerVerb: emittedHeader ? null : headerVerb,
+          emitEmptyNote: false,
+          suppressUserPrompt: promptSuppressed ? undefined : suppressUserPrompt,
+          skipToolCallIds: hookEmittedCalls,
+          skipToolResultIds: hookCompletedCalls,
+        });
+        firstPoll = false;
+        emittedHeader = true;
+        consecutiveErrors = 0;
+        if (delta.length > 0) sawNewEvent = true;
+        if (delta.some((event) => event.kind === "user")) promptSuppressed = true;
+
+        if (relay && (transcript.vmSessionId || transcript.branch || transcript.repo)) {
+          await relay.updateMatch({
+            vmSessionId: transcript.vmSessionId ?? turn.session.vmSessionId,
+            repo: transcript.repo ?? turn.session.repo,
+            branch: transcript.branch ?? turn.session.branch,
+          });
+        }
+
+        const hasEnoughEvents = sawNewEvent && (transcript.events.length > 0 || stoppedBeforePoll);
+        const readyToFinish = hasEnoughEvents && (transcript.turnComplete || stoppedBeforePoll) && activePermissionCount === 0;
+
+        if (stoppedBeforePoll && activePermissionCount === 0) {
+          const emittedAssistant = delta.some((e) => e.kind === "assistant");
+          if (!emittedAssistant && !transcript.turnComplete && stopHookEvent?.lastAssistantMessage) {
+            await turn.emit(stopHookEvent.lastAssistantMessage + "\n");
+          }
+          return { settled: true, transcript };
+        }
+        if (readyToFinish && (transcript.hasStopMarker || (delta.length === 0 && stableCompletePolls >= 1))) {
+          return { settled: true, transcript };
+        }
+        if (readyToFinish) {
+          stableCompletePolls = delta.length === 0 ? stableCompletePolls + 1 : 0;
+          if (transcript.hasStopMarker) return { settled: true, transcript };
+        } else {
+          stableCompletePolls = 0;
+        }
+      } catch (error) {
+        if (turn.signal.aborted) throw error;
+        if (stoppedBeforePoll && stopHookEvent?.lastAssistantMessage) {
+          await turn.emit(stopHookEvent.lastAssistantMessage + "\n");
+          return { settled: true };
+        }
+        consecutiveErrors += 1;
+        // Newly created cloud VMs can take a few seconds before teleport sees them.
+        if (consecutiveErrors >= 3 || Date.now() >= deadline) throw error;
+      }
+
+      if (Date.now() >= deadline) {
+        await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(turn.remoteId)}`);
+        return { settled: false };
+      }
+
+      const hooksLive = lastHookEventAt > 0 && Date.now() - lastHookEventAt < 120_000;
+      const waitMs = Math.min(hooksLive ? hookPollMs : basePollMs, Math.max(deadline - Date.now(), 0));
+      activeSleep = sleepInterruptible(waitMs, turn.signal);
+      await activeSleep.promise;
+      activeSleep = null;
     }
-    await sleep(Math.min(pollMs, Math.max(deadline - Date.now(), 0)), turn.signal);
+  } finally {
+    await relay?.close();
   }
 }
 
@@ -292,15 +534,73 @@ function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-function launchCloudPtyCommand(binary, prompt) {
+function launchCloudPtyCommand(binary, prompt, env = process.env) {
   const taskArg = "Task:\n" + prompt;
+  const extra = [];
+  if (env.CLOUD_ACP_CLAUDE_MODEL) extra.push("--model", env.CLOUD_ACP_CLAUDE_MODEL);
+  if (env.CLOUD_ACP_CLAUDE_EFFORT) extra.push("--effort", env.CLOUD_ACP_CLAUDE_EFFORT);
   if (process.platform === "darwin") {
-    return { command: "/usr/bin/script", args: ["-q", "/dev/null", binary, "--cloud", taskArg] };
+    return { command: "/usr/bin/script", args: ["-q", "/dev/null", binary, "--cloud", taskArg, ...extra] };
   }
   if (process.platform === "linux") {
-    return { command: "script", args: ["-qec", `${shellQuote(binary)} --cloud ${shellQuote(taskArg)}`, "/dev/null"] };
+    const quotedExtra = extra.map((arg) => shellQuote(arg)).join(" ");
+    const suffix = quotedExtra ? ` ${quotedExtra}` : "";
+    return { command: "script", args: ["-qec", `${shellQuote(binary)} --cloud ${shellQuote(taskArg)}${suffix}`, "/dev/null"] };
   }
   throw new Error("Starting Claude Cloud sessions requires macOS or Linux in this version");
+}
+
+// Creating an isolated pushed branch in a disposable worktree lets parallel cloud sessions
+// start cleanly from origin without colliding or touching the user's local checkout.
+async function prepareIsolatedCloudWorktree(cwd, env) {
+  if (env.CLOUD_ACP_AUTO_BRANCH !== "1") return null;
+  const repo = await readGitOriginSlug(cwd).catch(() => null);
+  if (!repo) return null;
+
+  const symref = await execFile("git", ["-C", cwd, "ls-remote", "--symref", "origin", "HEAD"], { timeout: 15_000 })
+    .then((r) => r.stdout.match(/ref: refs\/heads\/([^\t\r\n]+)\tHEAD/)?.[1] || "main")
+    .catch(() => null);
+  if (!symref) return null;
+
+  const currentBranch = await execFile("git", ["-C", cwd, "branch", "--show-current"], { timeout: 5_000 })
+    .then((r) => r.stdout.trim())
+    .catch(() => "");
+  let baseRef = symref;
+  if (currentBranch && currentBranch !== symref) {
+    const remoteHasBranch = await execFile("git", ["-C", cwd, "ls-remote", "--heads", "origin", currentBranch], { timeout: 10_000 })
+      .then((r) => Boolean(r.stdout.trim()))
+      .catch(() => false);
+    if (remoteHasBranch) baseRef = currentBranch;
+  }
+
+  const branch = `claude/acp-${randomBytes(4).toString("hex")}`;
+  const workDir = await mkdtemp(join(tmpdir(), "cloud-acp-launch-"));
+  const worktreeDir = join(workDir, "repo");
+  let worktreeAdded = false;
+  let branchPushed = false;
+
+  const cleanup = async ({ deleteRemote = false } = {}) => {
+    if (deleteRemote && branchPushed) {
+      await execFile("git", ["-C", cwd, "push", "-q", "--no-verify", "origin", "--delete", branch], { timeout: 15_000 }).catch(() => {});
+    }
+    if (worktreeAdded) {
+      await execFile("git", ["-C", cwd, "worktree", "remove", "--force", worktreeDir], { timeout: 15_000 }).catch(() => {});
+      await execFile("git", ["-C", cwd, "branch", "-q", "-D", branch], { timeout: 5_000 }).catch(() => {});
+    }
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  try {
+    await execFile("git", ["-C", cwd, "fetch", "-q", "origin", baseRef], { timeout: 20_000 });
+    await execFile("git", ["-C", cwd, "worktree", "add", "-q", "--no-track", "-b", branch, worktreeDir, "FETCH_HEAD"], { timeout: 20_000 });
+    worktreeAdded = true;
+    await execFile("git", ["-C", worktreeDir, "push", "-q", "--no-verify", "-u", "origin", branch], { timeout: 20_000 });
+    branchPushed = true;
+    return { repo, branch, baseRef, worktreeDir, cleanup };
+  } catch {
+    await cleanup({ deleteRemote: true });
+    return null;
+  }
 }
 
 async function claude(turn, env) {
@@ -383,30 +683,43 @@ async function claude(turn, env) {
     return;
   }
 
-  const pty = launchCloudPtyCommand(binary, turn.prompt);
+  const isolated = await prepareIsolatedCloudWorktree(turn.cwd, env);
+  const launchPrompt = isolated
+    ? `${turn.prompt}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
+    : turn.prompt;
+  const pty = launchCloudPtyCommand(binary, launchPrompt, env);
+  const launchTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
   let sessionId;
   let output = "";
-  const result = await run(
-    pty.command,
-    pty.args,
-    turn,
-    async (line) => {
-      const clean = stripVTControlCharacters(line).trim();
-      if (!sessionId && /Quick\s*safety\s*check/i.test(clean)) {
-        throw new Error("Claude Code requires workspace trust. Open Claude Code in this checkout and review its trust prompt before retrying.");
-      }
-      output = (output + "\n" + clean).slice(-4000);
-      const id = clean.match(claudeSessionIdInOutput)?.[1];
-      if (!sessionId && id) {
-        await turn.remember(id);
-        sessionId = id;
-        turn.remoteId = id;
-        await turn.emit("Started a Claude Cloud session. " + claudeLink(id));
-      }
-    },
-    { timeout: 120_000, interrupt: "SIGTERM" },
-  );
-  requireSuccess(result, Boolean(sessionId), output.trim(), "Claude Cloud launch");
+  try {
+    const result = await run(
+      pty.command,
+      pty.args,
+      launchTurn,
+      async (line) => {
+        const clean = stripVTControlCharacters(line).trim();
+        if (!sessionId && /Quick\s*safety\s*check/i.test(clean)) {
+          throw new Error("Claude Code requires workspace trust. Open Claude Code in this checkout and review its trust prompt before retrying.");
+        }
+        output = (output + "\n" + clean).slice(-4000);
+        const id = clean.match(claudeSessionIdInOutput)?.[1];
+        if (!sessionId && id) {
+          await turn.remember(id);
+          if (isolated) {
+            await turn.updateSession?.({ repo: isolated.repo, branch: isolated.branch });
+          }
+          sessionId = id;
+          turn.remoteId = id;
+          const branchNote = isolated ? ` · Branch: \`${isolated.branch}\`` : "";
+          await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + branchNote);
+        }
+      },
+      { timeout: 120_000, interrupt: "SIGTERM" },
+    );
+    requireSuccess(result, Boolean(sessionId), output.trim(), "Claude Cloud launch");
+  } finally {
+    await isolated?.cleanup({ deleteRemote: !sessionId });
+  }
 
   const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
   if (canPoll) {
@@ -414,7 +727,7 @@ async function claude(turn, env) {
     await watchClaudeUntilDone(turn, env, {
       requireNewEvent: false,
       resetCursor: true,
-      suppressUserPrompt: "Task:\n" + turn.prompt,
+      suppressUserPrompt: "Task:\n" + launchPrompt,
     });
   }
 }

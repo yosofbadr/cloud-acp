@@ -1,0 +1,641 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseRepoSlug } from "./claude-transcript.mjs";
+
+export const DEFAULT_RELAY_HOST = "127.0.0.1";
+export const DEFAULT_RELAY_PORT = 47891;
+const DEFAULT_PERMISSION_TIMEOUT_MS = 520_000;
+const NO_SUBSCRIBER_GRACE_MS = 2_500;
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_BUFFERED_EVENTS_PER_SESSION = 200;
+const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+export function defaultRelayStateRoot(env = process.env) {
+  return env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
+}
+
+export function relaySecretPath(stateRoot = defaultRelayStateRoot()) {
+  return join(stateRoot, "relay-secret");
+}
+
+export async function readRelaySecret(stateRoot = defaultRelayStateRoot(), env = process.env) {
+  if (typeof env.CLOUD_ACP_HOOK_SECRET === "string" && env.CLOUD_ACP_HOOK_SECRET.trim()) {
+    return env.CLOUD_ACP_HOOK_SECRET.trim();
+  }
+  const raw = await readFile(relaySecretPath(stateRoot), "utf8").catch(() => "");
+  return raw.trim() || null;
+}
+
+export async function loadOrCreateRelaySecret(stateRoot = defaultRelayStateRoot(), env = process.env) {
+  const existing = await readRelaySecret(stateRoot, env);
+  if (existing) return existing;
+  await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+  const generated = randomBytes(32).toString("hex");
+  const destination = relaySecretPath(stateRoot);
+  try {
+    await writeFile(destination, generated + "\n", { mode: 0o600, flag: "wx" });
+    return generated;
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      return (await readFile(destination, "utf8")).trim();
+    }
+    throw error;
+  }
+}
+
+function secretsMatch(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string" || !provided || !expected) {
+    return false;
+  }
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function isLoopbackAddress(address) {
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
+
+function isDirectLocalRequest(req) {
+  if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
+  // Reject proxied tunnel requests (Tailscale Funnel, Cloudflare Tunnel, etc.) on internal routes.
+  for (const header of [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "forwarded",
+    "cf-connecting-ip",
+    "tailscale-user-login",
+  ]) {
+    if (req.headers[header]) return false;
+  }
+  return true;
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new Error("Payload too large");
+    }
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  return JSON.parse(text);
+}
+
+function sendJson(res, status, body) {
+  if (res.writableEnded) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+    "cache-control": "no-store",
+  });
+  res.end(payload);
+}
+
+function normalizeHookPayload(raw, fallbackEvent = null) {
+  const input = raw?.input && typeof raw.input === "object" ? raw.input : raw;
+  const repo = parseRepoSlug(raw?.repo || raw?.remote || "");
+  const branch = typeof raw?.branch === "string" && raw.branch.trim()
+    ? raw.branch.trim()
+    : (typeof raw?.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null);
+  const baseRef = typeof raw?.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null;
+  const vmSessionId = typeof input?.session_id === "string" && input.session_id.trim()
+    ? input.session_id.trim()
+    : (typeof raw?.vmSessionId === "string" ? raw.vmSessionId.trim() : null);
+  const remoteId = typeof raw?.remoteId === "string" && raw.remoteId.trim() ? raw.remoteId.trim() : null;
+  const hookEvent = typeof input?.hook_event_name === "string"
+    ? input.hook_event_name
+    : (typeof raw?.hookEvent === "string" ? raw.hookEvent : fallbackEvent);
+
+  return {
+    id: randomUUID(),
+    receivedAt: new Date().toISOString(),
+    hookEvent,
+    vmSessionId,
+    remoteId,
+    repo,
+    branch,
+    baseRef,
+    cwd: typeof input?.cwd === "string" ? input.cwd : null,
+    model: typeof input?.model === "string" ? input.model : null,
+    permissionMode: typeof input?.permission_mode === "string" ? input.permission_mode : null,
+    toolName: typeof input?.tool_name === "string" ? input.tool_name : null,
+    toolInput: input?.tool_input ?? null,
+    toolUseId: typeof input?.tool_use_id === "string" ? input.tool_use_id : null,
+    toolResponse: input?.tool_response ?? null,
+    toolError: typeof input?.error === "string" ? input.error : null,
+    isInterrupt: Boolean(input?.is_interrupt),
+    permissionSuggestions: Array.isArray(input?.permission_suggestions) ? input.permission_suggestions : null,
+    lastAssistantMessage: typeof input?.last_assistant_message === "string" ? input.last_assistant_message : null,
+    message: typeof input?.message === "string" ? input.message : null,
+  };
+}
+
+export function eventMatchesSubscriber(event, match, knownSessions) {
+  if (!match) return false;
+  if (match.all === true) return true;
+  if (match.remoteId && event.remoteId && match.remoteId === event.remoteId) return true;
+  if (match.vmSessionId && event.vmSessionId && match.vmSessionId === event.vmSessionId) return true;
+
+  const known = event.vmSessionId ? knownSessions?.get(event.vmSessionId) : null;
+  const repo = event.repo || known?.repo || null;
+  const branches = new Set([event.branch, event.baseRef, known?.branch, known?.baseRef].filter(Boolean));
+  if (match.repo && repo && match.repo.toLowerCase() !== repo.toLowerCase()) {
+    return false;
+  }
+  if (match.branch && branches.has(match.branch)) {
+    return !match.repo || !repo || match.repo.toLowerCase() === repo.toLowerCase();
+  }
+  return false;
+}
+
+function writeSse(res, eventName, data) {
+  if (res.writableEnded || res.destroyed) return false;
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createRelayServer({
+  secret,
+  permissionTimeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
+  noSubscriberGraceMs = NO_SUBSCRIBER_GRACE_MS,
+} = {}) {
+  if (!secret) throw new Error("Relay server requires a non-empty secret");
+
+  const subscribers = new Map();
+  const pendingPermissions = new Map();
+  const knownSessions = new Map();
+  const eventBuffers = new Map();
+
+  function pruneOldSessions() {
+    const cutoff = Date.now() - SESSION_TTL_MS;
+    for (const [id, meta] of knownSessions.entries()) {
+      if (meta.lastSeenMs < cutoff) {
+        knownSessions.delete(id);
+        eventBuffers.delete(id);
+      }
+    }
+  }
+
+  function rememberSession(event) {
+    if (!event.vmSessionId) return;
+    const prev = knownSessions.get(event.vmSessionId) || {};
+    knownSessions.set(event.vmSessionId, {
+      vmSessionId: event.vmSessionId,
+      remoteId: event.remoteId || prev.remoteId || null,
+      repo: event.repo || prev.repo || null,
+      branch: event.branch || prev.branch || null,
+      baseRef: event.baseRef || prev.baseRef || null,
+      lastEvent: event.hookEvent || prev.lastEvent || null,
+      lastSeenMs: Date.now(),
+    });
+    const list = eventBuffers.get(event.vmSessionId) || [];
+    list.push(event);
+    if (list.length > MAX_BUFFERED_EVENTS_PER_SESSION) {
+      list.splice(0, list.length - MAX_BUFFERED_EVENTS_PER_SESSION);
+    }
+    eventBuffers.set(event.vmSessionId, list);
+  }
+
+  function matchingSubscribers(event) {
+    const matched = [];
+    for (const sub of subscribers.values()) {
+      if (eventMatchesSubscriber(event, sub.match, knownSessions)) {
+        matched.push(sub);
+      }
+    }
+    return matched;
+  }
+
+  function resolvePermission(requestId, responseBody) {
+    const pending = pendingPermissions.get(requestId);
+    if (!pending) return false;
+    pendingPermissions.delete(requestId);
+    clearTimeout(pending.timeoutTimer);
+    clearTimeout(pending.graceTimer);
+    sendJson(pending.res, 200, responseBody);
+    return true;
+  }
+
+  function deliverPendingPermissionsTo(sub) {
+    for (const pending of pendingPermissions.values()) {
+      if (pending.deliveredTo.has(sub.id)) continue;
+      if (!eventMatchesSubscriber(pending.event, sub.match, knownSessions)) continue;
+      pending.deliveredTo.add(sub.id);
+      clearTimeout(pending.graceTimer);
+      writeSse(sub.res, "permission_request", {
+        requestId: pending.requestId,
+        ...pending.event,
+      });
+    }
+  }
+
+  function replayBufferedEventsTo(sub) {
+    for (const list of eventBuffers.values()) {
+      for (const event of list) {
+        if (sub.sentEventIds.has(event.id)) continue;
+        if (!eventMatchesSubscriber(event, sub.match, knownSessions)) continue;
+        sub.sentEventIds.add(event.id);
+        writeSse(sub.res, "hook_event", event);
+      }
+    }
+  }
+
+  function checkHookAuth(req) {
+    const auth = req.headers.authorization || "";
+    const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    return secretsMatch(provided, secret);
+  }
+
+  function checkLocalAuth(req) {
+    if (!isDirectLocalRequest(req)) return false;
+    const provided = typeof req.headers["x-cloud-acp-secret"] === "string"
+      ? req.headers["x-cloud-acp-secret"].trim()
+      : "";
+    return secretsMatch(provided, secret);
+  }
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    const path = url.pathname;
+
+    if (req.method === "GET" && path === "/health") {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === "POST" && path === "/hook/event") {
+      if (!checkHookAuth(req)) {
+        sendJson(res, 401, { error: "Unauthorized" });
+        return;
+      }
+      let raw;
+      try {
+        raw = await readJsonBody(req);
+      } catch (error) {
+        sendJson(res, 400, { error: error.message });
+        return;
+      }
+      pruneOldSessions();
+      const event = normalizeHookPayload(raw, "Event");
+      rememberSession(event);
+      for (const sub of matchingSubscribers(event)) {
+        sub.sentEventIds.add(event.id);
+        writeSse(sub.res, "hook_event", event);
+      }
+      sendJson(res, 200, {});
+      return;
+    }
+
+    if (req.method === "POST" && path === "/hook/permission") {
+      if (!checkHookAuth(req)) {
+        sendJson(res, 401, { error: "Unauthorized" });
+        return;
+      }
+      let raw;
+      try {
+        raw = await readJsonBody(req);
+      } catch (error) {
+        sendJson(res, 400, { error: error.message });
+        return;
+      }
+      pruneOldSessions();
+      const event = normalizeHookPayload(raw, "PermissionRequest");
+      rememberSession(event);
+
+      const requestId = randomUUID();
+      const matched = matchingSubscribers(event);
+      const pending = {
+        requestId,
+        event,
+        res,
+        deliveredTo: new Set(),
+        graceTimer: null,
+        timeoutTimer: null,
+      };
+      pendingPermissions.set(requestId, pending);
+
+      req.once("close", () => {
+        if (!res.writableEnded) {
+          pendingPermissions.delete(requestId);
+          clearTimeout(pending.timeoutTimer);
+          clearTimeout(pending.graceTimer);
+        }
+      });
+
+      pending.timeoutTimer = setTimeout(() => {
+        resolvePermission(requestId, {});
+      }, permissionTimeoutMs).unref();
+
+      if (matched.length > 0) {
+        for (const sub of matched) {
+          pending.deliveredTo.add(sub.id);
+          writeSse(sub.res, "permission_request", { requestId, ...event });
+        }
+      } else {
+        // Fall back promptly to claude.ai/code if no local ACP client is watching this session.
+        pending.graceTimer = setTimeout(() => {
+          if (pending.deliveredTo.size === 0) {
+            resolvePermission(requestId, {});
+          }
+        }, noSubscriberGraceMs).unref();
+      }
+      return;
+    }
+
+    if (path.startsWith("/internal/")) {
+      if (!checkLocalAuth(req)) {
+        sendJson(res, 403, { error: "Forbidden" });
+        return;
+      }
+
+      if (req.method === "GET" && path === "/internal/status") {
+        pruneOldSessions();
+        sendJson(res, 200, {
+          ok: true,
+          subscribers: subscribers.size,
+          pendingPermissions: pendingPermissions.size,
+          sessions: [...knownSessions.values()],
+        });
+        return;
+      }
+
+      if (req.method === "GET" && path === "/internal/stream") {
+        const subscriberId = url.searchParams.get("subscriberId") || randomUUID();
+        const match = {
+          all: url.searchParams.get("all") === "1",
+          repo: parseRepoSlug(url.searchParams.get("repo") || "") || null,
+          branch: url.searchParams.get("branch") || null,
+          vmSessionId: url.searchParams.get("vmSessionId") || null,
+          remoteId: url.searchParams.get("remoteId") || null,
+        };
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        });
+        const sub = { id: subscriberId, res, match, sentEventIds: new Set() };
+        subscribers.set(subscriberId, sub);
+        writeSse(res, "ready", { subscriberId });
+
+        if (url.searchParams.get("replay") !== "0") {
+          replayBufferedEventsTo(sub);
+        }
+        deliverPendingPermissionsTo(sub);
+
+        const heartbeat = setInterval(() => {
+          if (!writeSse(res, "ping", { t: Date.now() })) {
+            clearInterval(heartbeat);
+            subscribers.delete(subscriberId);
+          }
+        }, 20_000).unref();
+
+        req.once("close", () => {
+          clearInterval(heartbeat);
+          subscribers.delete(subscriberId);
+          // Release any pending permission that was only delivered to this now-gone subscriber.
+          for (const pending of [...pendingPermissions.values()]) {
+            pending.deliveredTo.delete(subscriberId);
+            if (pending.deliveredTo.size === 0 && matchingSubscribers(pending.event).length === 0) {
+              resolvePermission(pending.requestId, {});
+            }
+          }
+        });
+        return;
+      }
+
+      if (req.method === "POST" && path === "/internal/watch") {
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          sendJson(res, 400, { error: error.message });
+          return;
+        }
+        const sub = subscribers.get(body.subscriberId);
+        if (!sub) {
+          sendJson(res, 404, { error: "Subscriber not found" });
+          return;
+        }
+        if (typeof body.repo === "string") sub.match.repo = parseRepoSlug(body.repo) || null;
+        if (typeof body.branch === "string" && body.branch) sub.match.branch = body.branch;
+        if (typeof body.vmSessionId === "string" && body.vmSessionId) sub.match.vmSessionId = body.vmSessionId;
+        if (typeof body.remoteId === "string" && body.remoteId) sub.match.remoteId = body.remoteId;
+        replayBufferedEventsTo(sub);
+        deliverPendingPermissionsTo(sub);
+        sendJson(res, 200, { ok: true, match: sub.match });
+        return;
+      }
+
+      if (req.method === "POST" && path === "/internal/decide") {
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          sendJson(res, 400, { error: error.message });
+          return;
+        }
+        const { requestId, decision, updatedPermissions, message } = body;
+        if (!requestId || !pendingPermissions.has(requestId)) {
+          sendJson(res, 404, { error: "Pending permission not found" });
+          return;
+        }
+        if (decision === "allow") {
+          const decisionObj = { behavior: "allow" };
+          if (Array.isArray(updatedPermissions) && updatedPermissions.length > 0) {
+            decisionObj.updatedPermissions = updatedPermissions;
+          }
+          resolvePermission(requestId, {
+            hookSpecificOutput: {
+              hookEventName: "PermissionRequest",
+              decision: decisionObj,
+            },
+          });
+        } else if (decision === "deny") {
+          resolvePermission(requestId, {
+            hookSpecificOutput: {
+              hookEventName: "PermissionRequest",
+              decision: {
+                behavior: "deny",
+                message: typeof message === "string" && message ? message : "Denied in ACP client.",
+              },
+            },
+          });
+        } else {
+          resolvePermission(requestId, {});
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+    }
+
+    sendJson(res, 404, { error: "Not found" });
+  });
+
+  const closeAll = () => {
+    for (const requestId of [...pendingPermissions.keys()]) {
+      resolvePermission(requestId, {});
+    }
+    for (const sub of subscribers.values()) {
+      try { sub.res.end(); } catch {}
+    }
+    subscribers.clear();
+  };
+
+  return {
+    server,
+    closeAll,
+    getStats: () => ({
+      subscribers: subscribers.size,
+      pendingPermissions: pendingPermissions.size,
+      sessions: knownSessions.size,
+    }),
+  };
+}
+
+export async function connectRelayClient({
+  relayUrl,
+  secret,
+  match = {},
+  onEvent,
+  onPermissionRequest,
+  signal,
+} = {}) {
+  if (!relayUrl || !secret) return null;
+
+  const base = relayUrl.replace(/\/+$/, "");
+  const subscriberId = randomUUID();
+  const params = new URLSearchParams({ subscriberId, replay: "1" });
+  if (match.repo) params.set("repo", match.repo);
+  if (match.branch) params.set("branch", match.branch);
+  if (match.vmSessionId) params.set("vmSessionId", match.vmSessionId);
+  if (match.remoteId) params.set("remoteId", match.remoteId);
+
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  let response;
+  try {
+    const connectTimer = setTimeout(() => controller.abort(new Error("Relay connect timeout")), 2500);
+    try {
+      response = await fetch(`${base}/internal/stream?${params.toString()}`, {
+        headers: { "x-cloud-acp-secret": secret },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(connectTimer);
+    }
+  } catch {
+    signal?.removeEventListener("abort", onAbort);
+    return null;
+  }
+
+  if (!response.ok || !response.body) {
+    signal?.removeEventListener("abort", onAbort);
+    return null;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let closed = false;
+
+  const dispatchFrame = (frameText) => {
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of frameText.split(/\r?\n/)) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length === 0) return;
+    let data;
+    try {
+      data = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+    if (eventName === "hook_event") {
+      Promise.resolve(onEvent?.(data)).catch(() => {});
+    } else if (eventName === "permission_request") {
+      Promise.resolve(onPermissionRequest?.(data)).catch(() => {});
+    }
+  };
+
+  const pump = (async () => {
+    try {
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (frame.trim()) dispatchFrame(frame);
+        }
+      }
+    } catch {
+      // Closed or aborted.
+    } finally {
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+    }
+  })();
+
+  return {
+    subscriberId,
+    async updateMatch(patch) {
+      if (closed) return false;
+      try {
+        const res = await fetch(`${base}/internal/watch`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-cloud-acp-secret": secret,
+          },
+          body: JSON.stringify({ subscriberId, ...patch }),
+          signal: controller.signal,
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    async decide(requestId, decision, { updatedPermissions, message } = {}) {
+      try {
+        const res = await fetch(`${base}/internal/decide`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-cloud-acp-secret": secret,
+          },
+          body: JSON.stringify({ requestId, decision, updatedPermissions, message }),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    async close() {
+      closed = true;
+      signal?.removeEventListener("abort", onAbort);
+      controller.abort();
+      try { await reader.cancel(); } catch {}
+      await pump.catch(() => {});
+    },
+  };
+}

@@ -19,7 +19,15 @@ import {
   resolveRepoForSession,
 } from "./claude-transcript.mjs";
 import { syncGithubCloudSessions } from "./github-watch.mjs";
+import { installHooksInRepo } from "./hooks.mjs";
 import { loaders, providers } from "./providers.mjs";
+import {
+  DEFAULT_RELAY_HOST,
+  DEFAULT_RELAY_PORT,
+  createRelayServer,
+  loadOrCreateRelaySecret,
+  relaySecretPath,
+} from "./relay.mjs";
 import { Sessions } from "./sessions.mjs";
 import {
   detectT3ClaudeCloudProvider,
@@ -29,9 +37,11 @@ import {
 } from "./t3-sync.mjs";
 
 const execFile = promisify(execFileCallback);
-const version = "0.2.0";
+const version = "0.3.0";
 const usage = `Usage:
   cloud-acp <codex|claude>                         Run as an ACP agent over stdio
+  cloud-acp relay [--port <n>] [--print-config]    Run the local hook & approval relay server
+  cloud-acp init-hooks [repo_path]                 Install secret-free Claude Cloud hooks into a repo
   cloud-acp open <url|session_id> [options]        Register and open a cloud session in T3 Code
   cloud-acp watch-github [owner/repo] [options]    Open CI/issue cloud sessions from GitHub in T3 Code
   cloud-acp fetch <url|session_id> [options]       Fetch and display a Claude Cloud transcript
@@ -69,6 +79,7 @@ const BOOLEAN_FLAGS = new Set([
   "issues",
   "register-only",
   "no-watch",
+  "print-config",
 ]);
 
 function parseFlags(argv) {
@@ -109,6 +120,10 @@ if (command === "--help" || command === "-h" || !command) {
   console.log(version);
 } else if (Object.hasOwn(providers, command) && rest.length === 0) {
   await serve(command);
+} else if (command === "relay") {
+  await runRelay(rest);
+} else if (command === "init-hooks") {
+  await runInitHooks(rest);
 } else if (command === "open") {
   await runOpen(rest);
 } else if (command === "watch-github") {
@@ -163,6 +178,60 @@ async function resolveAndUpsert(remoteId, flags, sessions) {
     status: typeof flags.status === "string" ? flags.status : undefined,
     url: claudeLink(remoteId),
   });
+}
+
+async function runRelay(argv) {
+  const { flags } = parseFlags(argv);
+  const root = stateRoot();
+  const secret = await loadOrCreateRelaySecret(root);
+  const host = typeof flags.host === "string" ? flags.host : DEFAULT_RELAY_HOST;
+  const port = Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
+
+  if (flags["print-config"]) {
+    const publicUrl = process.env.CLOUD_ACP_HOOK_URL || "<your-https-tunnel-url>";
+    console.log(`Relay listen:  http://${host}:${port}`);
+    console.log(`Secret file:   ${relaySecretPath(root)}`);
+    console.log("\nClaude Cloud Environment variables (claude.ai/code -> Environment settings):");
+    console.log(`  CLOUD_ACP_HOOK_URL=${publicUrl}`);
+    console.log(`  CLOUD_ACP_HOOK_SECRET=${secret}`);
+    return;
+  }
+
+  const relay = createRelayServer({ secret });
+  await new Promise((resolveListen, rejectListen) => {
+    relay.server.once("error", rejectListen);
+    relay.server.listen(port, host, resolveListen);
+  });
+  const addr = relay.server.address();
+  console.error(`cloud-acp relay ${version} listening on http://${host}:${addr.port} (secret: ${relaySecretPath(root)})`);
+
+  const shutdown = () => {
+    relay.closeAll();
+    relay.server.close(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}
+
+async function runInitHooks(argv) {
+  const { positionals, flags } = parseFlags(argv);
+  const targetDir = resolve(positionals[0] || process.cwd());
+  const root = stateRoot();
+  const secret = await loadOrCreateRelaySecret(root);
+  const result = await installHooksInRepo(targetDir);
+
+  if (flags.json) {
+    console.log(JSON.stringify({ ...result, secretFile: relaySecretPath(root) }, null, 2));
+    return;
+  }
+  console.log(`Installed cloud-acp hooks in ${targetDir}:`);
+  console.log(`  script:   ${result.scriptPath}`);
+  console.log(`  settings: ${result.settingsPath}`);
+  console.log(`  events:   ${result.events.join(", ")}`);
+  console.log("\nThese files contain no secrets or URLs and no-op locally (CLAUDE_CODE_REMOTE != true).");
+  console.log("Set these in your Claude Cloud Environment variables (claude.ai/code):");
+  console.log(`  CLOUD_ACP_HOOK_URL=<your-https-relay-url>`);
+  console.log(`  CLOUD_ACP_HOOK_SECRET=${secret}`);
 }
 
 async function runRegister(argv) {
@@ -510,6 +579,10 @@ async function serve(provider) {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: chunk },
         });
+        const requestPermission = (request) => client.request(acp.methods.client.session.requestPermission, {
+          sessionId,
+          ...request,
+        });
         await providers[provider]({
           cwd: session.cwd,
           remoteId: session.remoteId,
@@ -519,6 +592,7 @@ async function serve(provider) {
           prompt: text,
           emit,
           emitUpdate,
+          requestPermission,
           saveTranscript: (remoteId, transcript) => sessions.saveTranscript(remoteId, transcript),
           updateSession: async (patch) => {
             Object.assign(session, patch, { updatedAt: new Date().toISOString() });

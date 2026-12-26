@@ -12,6 +12,7 @@ const localCommandPattern = /^\s*(?:<local-command-caveat>|<local-command-stdout
 const teleportContinuePrefix = "This session is being continued from another machine.";
 const compactSummaryPrefix = "This session is being continued from a previous conversation that ran out of context.";
 const orphanedShellNotice = "Background shell command didn't finish before the previous session ended";
+const teleportUnfinishedToolPrefix = "[Tool call result not in this copy:";
 
 const IMAGE_MIME_EXTENSIONS = {
   "image/png": ".png",
@@ -363,6 +364,7 @@ export function parseClaudeTranscript(jsonlText) {
   let model = null;
   let title = null;
   let customTitle = null;
+  let vmSessionId = null;
   let lastTimestamp = null;
   let turnComplete = false;
   let hasStopMarker = false;
@@ -387,6 +389,9 @@ export function parseClaudeTranscript(jsonlText) {
     }
     if (!branch && typeof record.gitBranch === "string" && record.gitBranch.trim()) {
       branch = record.gitBranch.trim();
+    }
+    if (!vmSessionId && typeof record.sessionId === "string" && record.sessionId.trim()) {
+      vmSessionId = record.sessionId.trim();
     }
     if (record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) continue;
 
@@ -424,6 +429,11 @@ export function parseClaudeTranscript(jsonlText) {
             if (!isLocalTeleportNoise(block.text)) textParts.push(block.text);
           } else if (block.type === "tool_result") {
             const output = stringifyToolResultContent(block.content);
+            if (output.trimStart().startsWith(teleportUnfinishedToolPrefix)) {
+              // Teleport inserts a placeholder when a tool is still running on the cloud VM;
+              // skip it so the tool stays in_progress until its real result lands.
+              continue;
+            }
             const images = extractToolResultImages(block.content);
             if (timestamp) lastTimestamp = timestamp;
             turnComplete = false;
@@ -525,6 +535,7 @@ export function parseClaudeTranscript(jsonlText) {
     title: customTitle ?? title ?? derivedTitle,
     branch,
     model,
+    vmSessionId,
     lastTimestamp,
     turnComplete,
     hasStopMarker,
@@ -757,6 +768,7 @@ export async function fetchClaudeTranscript({
       branch: checkedOutBranch || parsed.branch,
       model: parsed.model,
       title: parsed.title,
+      vmSessionId: parsed.vmSessionId,
       lastTimestamp: parsed.lastTimestamp,
       turnComplete: parsed.turnComplete,
       hasStopMarker: parsed.hasStopMarker,
@@ -775,7 +787,7 @@ export async function fetchClaudeTranscript({
   }
 }
 
-function toolKindForName(name) {
+export function toolKindForName(name) {
   switch (name) {
     case "Bash":
     case "Shell":
@@ -802,7 +814,7 @@ function toolKindForName(name) {
   }
 }
 
-function summarizeToolTitle(name, input) {
+export function summarizeToolTitle(name, input) {
   if (!input || typeof input !== "object") return name;
   const detail =
     typeof input.command === "string" ? input.command
@@ -877,7 +889,14 @@ async function loadInlineImageBase64(image) {
 export async function emitTranscriptEvents(
   events,
   emitUpdate,
-  { mode = "prompt", suppressUserPrompt, fullPrompt = false, allEvents } = {},
+  {
+    mode = "prompt",
+    suppressUserPrompt,
+    fullPrompt = false,
+    allEvents,
+    skipToolCallIds,
+    skipToolResultIds,
+  } = {},
 ) {
   const contextEvents = allEvents ?? events;
   const toolCallsById = new Map();
@@ -919,6 +938,17 @@ export async function emitTranscriptEvents(
       const kind = toolKindForName(event.name);
       const localImagePath =
         event.localImagePath ?? (kind === "read" ? toolResultLocalImageById.get(event.toolCallId) : undefined);
+      if (skipToolCallIds?.has(event.toolCallId)) {
+        if (localImagePath) {
+          await emitUpdate({
+            sessionUpdate: "tool_call_update",
+            toolCallId: event.toolCallId,
+            locations: [{ path: localImagePath }],
+            rawInput: rewriteImageToolInput(event.input, localImagePath),
+          });
+        }
+        continue;
+      }
       const rawInput = localImagePath ? rewriteImageToolInput(event.input, localImagePath) : event.input;
       const update = {
         sessionUpdate: "tool_call",
@@ -934,6 +964,10 @@ export async function emitTranscriptEvents(
       }
       await emitUpdate(update);
     } else if (event.kind === "tool_result") {
+      const hasImages = Array.isArray(event.images) && event.images.length > 0;
+      if (skipToolResultIds?.has(event.toolCallId) && !hasImages) {
+        continue;
+      }
       const content = [];
       const rawOutputBlocks = [];
       if (event.output) {

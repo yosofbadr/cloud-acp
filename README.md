@@ -64,6 +64,28 @@ Any ACP v1 client (such as `codecompanion.nvim`, `avante.nvim`, or `agentic.nvim
 - **Import history**: ACP clients that support `session/list` and `session/load` (such as T3 Code's **List sessions → Import**) can browse registered sessions and replay full transcripts.
 - **Screenshots and images**: images returned by `Read` or tool calls on the cloud VM are decoded from the transcript into `~/.cloud-acp/claude/media/` and rewritten to local paths so T3 Code and other ACP clients render them inline instead of showing broken remote `/tmp/...` links.
 
+## Live approvals and sub-second streaming (hook bridge)
+
+By default, `cloud-acp` polls Claude Cloud transcripts every ~20s via `--teleport`. To get **instant (<1s) tool streaming, native Allow/Deny permission cards right inside T3 Code (or any ACP client), and immediate turn-completion wakeups**, enable the built-in hook relay:
+
+```sh
+# 1. Start the local hook relay (binds 127.0.0.1:47891, generates ~/.cloud-acp/relay-secret)
+cloud-acp relay
+
+# 2. Expose 127.0.0.1:47891 over HTTPS (Tailscale Funnel gives a permanent URL)
+tailscale funnel --bg --https=10000 http://127.0.0.1:47891
+# Or with Cloudflare Tunnel:
+# cloudflared tunnel --url http://127.0.0.1:47891
+
+# 3. Install the secret-free Claude Cloud hook into your repository and push it
+cloud-acp init-hooks /path/to/your/repo
+
+# 4. Print the two env vars to paste into your Claude Cloud Environment (claude.ai/code)
+cloud-acp relay --print-config
+```
+
+Set `CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET` in your Claude Cloud Environment variables (`claude.ai/code` -> Environment settings). The committed `.claude/hooks/cloud-acp-hook.mjs` contains no secrets or URLs, no-ops locally (`CLAUDE_CODE_REMOTE != true`), and falls back cleanly to `claude.ai/code` whenever your laptop is offline.
+
 ## Triggered & CI sessions
 
 ### Open any cloud session from a script or skill
@@ -107,7 +129,7 @@ cloud-acp sync --dry-run
 | Attach to existing `claude.ai/code` URL | Yes (`attach <url>` / `watch <url>`) | Adapter-started sessions only |
 | Follow-up messages | Yes (`claude -p --cloud <id>`) + auto-poll reply | Yes (`codex exec --cloud resume`) |
 | `session/list` and `session/load` | Yes (full transcript replay) | Yes |
-| Interactive approval prompts in ACP | Not exposed by CLI — click the `claude.ai/code` link in the thread | CLI exits on approval required |
+| Interactive approval prompts in ACP | Yes via hook bridge (`cloud-acp relay` + `init-hooks`); falls back to `claude.ai/code` link if offline | CLI exits on approval required |
 | Auto-list web/mobile sessions without URLs | Waiting on upstream CLI support ([claude-code#102922](https://github.com/anthropics/claude-code/issues/102922)) | Not exposed by CLI |
 
 Temporary `--shared` clones and temporary `~/.claude/projects` transcript files created during `--teleport` fetches are deleted immediately after reading (and on `SIGINT`/`SIGTERM`), so your local repo and transcript history stay clean.
@@ -122,6 +144,9 @@ Temporary `--shared` clones and temporary `~/.claude/projects` transcript files 
 | `CLOUD_ACP_WATCH_MINUTES` | `30` | Max watch duration per turn before pausing |
 | `CLOUD_ACP_WAIT_REPLY` | `1` | Set to `0` to return immediately after queuing follow-ups instead of polling |
 | `CLOUD_ACP_FULL_PROMPT` | `0` | Set to `1` to display long initial cloud briefs verbatim instead of compacting to 4 lines |
+| `CLOUD_ACP_AUTO_BRANCH` | `0` | Set to `1` to start each new Claude Cloud session on its own isolated `claude/acp-*` branch (ideal for parallel `delegate_task` runs) |
+| `CLOUD_ACP_CLAUDE_MODEL` / `CLOUD_ACP_CLAUDE_EFFORT` | CLI defaults | Optional `--model` and `--effort` passed when launching new Claude Cloud sessions |
+| `CLOUD_ACP_RELAY_URL` / `CLOUD_ACP_RELAY_PORT` / `CLOUD_ACP_HOOK_SECRET` | `http://127.0.0.1:47891` / `~/.cloud-acp/relay-secret` | Local hook & approval relay address and Bearer token |
 | `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `t3` / `gh` | Override CLI binary paths |
 | `CLOUD_ACP_T3_PROVIDER` | auto-detected | Override the T3 Code provider instance ID |
 
