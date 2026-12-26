@@ -210,11 +210,21 @@ export async function configureTailscaleFunnel({
   return { configured: true, ...info, active: true };
 }
 
+export const CLAUDE_ACCENT_COLOR = "#d97757";
+
+export async function resolveCodexBinary(env = process.env) {
+  if (env.CLOUD_ACP_CODEX_BIN) return env.CLOUD_ACP_CODEX_BIN;
+  const onPath = await whichBinary("codex", env);
+  return onPath || "codex";
+}
+
 export async function configureT3CodeProvider({
   t3Home = process.env.T3CODE_HOME || join(homedir(), ".t3"),
   nodeBin = process.execPath,
   cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.url)),
   claudeBin,
+  codexBin,
+  includeCodex = false,
   relayPort = DEFAULT_RELAY_PORT,
   providerId = "acpRegistry_claude_cloud",
   dryRun = false,
@@ -251,6 +261,7 @@ export async function configureT3CodeProvider({
     driver: "acpRegistry",
     enabled: true,
     displayName: previous.displayName || "Claude Cloud",
+    accentColor: previous.accentColor || CLAUDE_ACCENT_COLOR,
     config: {
       source: "local",
       commandPath: nodeBin,
@@ -259,10 +270,35 @@ export async function configureT3CodeProvider({
     environment: [...envMap.values()],
   };
 
+  let codexProviderId = null;
+  if (includeCodex) {
+    codexProviderId = "acpRegistry_codex_cloud";
+    const resolvedCodex = codexBin || (await resolveCodexBinary());
+    const prevCodex = settings.providerInstances[codexProviderId] || {};
+    const codexEnv = new Map(
+      (Array.isArray(prevCodex.environment) ? prevCodex.environment : [])
+        .filter((entry) => entry && typeof entry.name === "string")
+        .map((entry) => [entry.name, entry]),
+    );
+    codexEnv.set("CLOUD_ACP_CODEX_BIN", { name: "CLOUD_ACP_CODEX_BIN", value: resolvedCodex, sensitive: false });
+    settings.providerInstances[codexProviderId] = {
+      ...prevCodex,
+      driver: "acpRegistry",
+      enabled: true,
+      displayName: prevCodex.displayName || "Codex Cloud",
+      config: {
+        source: "local",
+        commandPath: nodeBin,
+        commandArgs: [cliPath, "codex"],
+      },
+      environment: [...codexEnv.values()],
+    };
+  }
+
   if (!dryRun) {
     await writeFile(settingsPath, JSON.stringify(settings, null, 2) + "\n");
   }
-  return { configured: !dryRun, providerId: targetId, settingsPath, created: !existingId };
+  return { configured: !dryRun, providerId: targetId, codexProviderId, settingsPath, created: !existingId };
 }
 
 export async function installBundledSkills({

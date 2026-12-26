@@ -34,7 +34,7 @@ cloud-acp doctor
 `cloud-acp setup --install` automatically:
 1. Installs and starts the local hook & approval relay (`launchd` on macOS, `systemd --user` on Linux).
 2. Enables Tailscale Funnel on port `10000` if Tailscale Funnel is available (or prints the 1-line `cloudflared` command).
-3. Registers **Claude Cloud** in T3 Code (`~/.t3/userdata/settings.json`) with Anthropic models (`Claude Opus`, `Claude Sonnet`, `Claude Haiku`) and reasoning effort (`Low`–`Max`) right in T3 Code's model picker.
+3. Registers **Claude Cloud** in T3 Code (`~/.t3/userdata/settings.json`) with Claude's orange accent badge (`#d97757`), Anthropic models (`Claude Opus`, `Claude Sonnet`, `Claude Haiku`), and reasoning effort (`Low`–`Max`) right in T3 Code's model picker. Pass `--codex` to also register **Codex Cloud** as a separate entry.
 4. Installs the bundled `claude-cloud` skill so T3 Code agents delegate cloud work via native `delegate_task` child threads with automatic parent wakeup.
 
 Then paste the two printed env vars (`CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET`) once into `https://claude.ai/code` -> **Environment settings**, and run `cloud-acp init-hooks` inside any repo where you want `<1s` streaming and native Allow/Deny cards.

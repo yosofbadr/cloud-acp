@@ -101,6 +101,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-service",
   "no-t3",
   "no-skills",
+  "codex",
 ]);
 
 function parseFlags(argv) {
@@ -563,7 +564,7 @@ async function runSetup(argv = []) {
       : await configureTailscaleFunnel({ relayPort: port }).catch((error) => ({ configured: false, error: error.message }));
     const t3 = flags["no-t3"]
       ? { skipped: true }
-      : await configureT3CodeProvider({ relayPort: port, dryRun });
+      : await configureT3CodeProvider({ relayPort: port, includeCodex: Boolean(flags.codex), dryRun });
     const skills = flags["no-skills"]
       ? { skipped: true }
       : await installBundledSkills({ force: Boolean(flags.force), dryRun });
