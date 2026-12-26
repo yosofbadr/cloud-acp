@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFile as execFileCallback } from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -52,9 +52,9 @@ import {
 } from "./t3-sync.mjs";
 
 const execFile = promisify(execFileCallback);
-const version = "0.4.0";
+const version = "0.4.1";
 const usage = `Usage:
-  cloud-acp <codex|claude>                         Run as an ACP agent over stdio
+  cloud-acp <codex|claude> [--login]               Run as an ACP agent over stdio (or run interactive CLI login)
   cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
   cloud-acp doctor [--json]                        Verify CLI, relay, HTTPS tunnel, T3 provider, and repo hooks
   cloud-acp relay [install|uninstall|status]       Run or manage the background hook & approval relay
@@ -140,6 +140,8 @@ if (command === "--help" || command === "-h" || !command) {
   console.log(usage);
 } else if (command === "--version" || command === "-v") {
   console.log(version);
+} else if (Object.hasOwn(providers, command) && rest.length === 1 && rest[0] === "--login") {
+  await runProviderLogin(command);
 } else if (Object.hasOwn(providers, command) && rest.length === 0) {
   await serve(command);
 } else if (command === "relay") {
@@ -641,6 +643,77 @@ async function runSetup(argv = []) {
   }, null, 2));
 }
 
+async function runProviderLogin(provider) {
+  const bin = provider === "codex"
+    ? process.env.CLOUD_ACP_CODEX_BIN || "codex"
+    : process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
+  const args = provider === "codex" ? ["login"] : ["auth", "login"];
+
+  await new Promise((resolveDone) => {
+    const child = spawn(bin, args, { stdio: "inherit", env: process.env });
+    child.on("error", (error) => {
+      if (error?.code === "ENOENT") {
+        console.error(
+          provider === "codex"
+            ? `Could not find \`${bin}\`. Install the Codex CLI first, then run \`codex login\`.`
+            : `Could not find \`${bin}\`. Install Claude Code first, then run \`claude auth login\`.`,
+        );
+      } else {
+        console.error(error?.message || String(error));
+      }
+      process.exitCode = 1;
+      resolveDone();
+    });
+    child.on("exit", (code, signal) => {
+      process.exitCode = code ?? (signal ? 1 : 0);
+      resolveDone();
+    });
+  });
+}
+
+function buildAuthMethods(provider, clientCapabilities) {
+  const terminalAuth = Boolean(
+    clientCapabilities?.auth?.terminal || clientCapabilities?._meta?.["terminal-auth"],
+  );
+  if (!terminalAuth) return [];
+
+  if (provider === "codex") {
+    return [
+      {
+        id: "codex-login",
+        name: "Sign in to Codex",
+        description: "Sign in to Codex in your terminal (`codex login`).",
+        type: "terminal",
+        args: ["--login"],
+        _meta: {
+          "terminal-auth": {
+            command: process.env.CLOUD_ACP_CODEX_BIN || "codex",
+            args: ["login"],
+            label: "Sign in to Codex",
+          },
+        },
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "claude-login",
+      name: "Sign in to Claude",
+      description: "Sign in to Claude Code in your terminal (`claude auth login`).",
+      type: "terminal",
+      args: ["--login"],
+      _meta: {
+        "terminal-auth": {
+          command: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
+          args: ["auth", "login"],
+          label: "Sign in to Claude",
+        },
+      },
+    },
+  ];
+}
+
 async function serve(provider) {
   const sessions = new Sessions(join(stateRoot(), provider));
   const active = new Map();
@@ -657,14 +730,14 @@ async function serve(provider) {
   }
 
   const agent = acp.agent({ name: "cloud-acp", version })
-    .onRequest("initialize", () => ({
+    .onRequest("initialize", ({ params }) => ({
       protocolVersion: acp.PROTOCOL_VERSION,
       agentInfo: { name: "cloud-acp", title: provider === "codex" ? "Codex Cloud" : "Claude Cloud", version },
       agentCapabilities: {
         loadSession: true,
         sessionCapabilities: { list: {}, resume: {} },
       },
-      authMethods: [],
+      authMethods: buildAuthMethods(provider, params?.clientCapabilities),
     }))
     .onRequest("session/new", async ({ params }) => {
       const session = await sessions.create(validateWorkspace(params));

@@ -127,3 +127,76 @@ test("Claude reports an untrusted workspace before creating a session", {
   assert.deepEqual(await client.request("session/list", { cwd }), { sessions: [] });
   await client.close();
 });
+
+test("initialize advertises ACP Terminal Auth when supported and --login delegates to the CLI", {
+  timeout: 10_000,
+}, async (t) => {
+  const cwd = await workspace(t);
+
+  for (const [provider, expectedId, expectedLoginOutput] of [
+    ["claude", "claude-login", "fixture claude auth login ok"],
+    ["codex", "codex-login", "fixture codex login ok"],
+  ]) {
+    const child = spawn(process.execPath, [cli, provider], {
+      env: {
+        ...process.env,
+        CLOUD_ACP_STATE_DIR: join(cwd, `state-${provider}`),
+        CLOUD_ACP_CLAUDE_BIN: fixture,
+        CLOUD_ACP_CODEX_BIN: fixture,
+      },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    t.after(() => child.kill());
+
+    const initLine = new Promise((resolve, reject) => {
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        buf += chunk;
+        const idx = buf.indexOf("\n");
+        if (idx !== -1) resolve(JSON.parse(buf.slice(0, idx)));
+      });
+      child.once("error", reject);
+    });
+
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientInfo: { name: "ACP Registry Validator", version: "1.0.0" },
+        clientCapabilities: {
+          terminal: true,
+          auth: { terminal: true },
+          _meta: { "terminal-auth": true },
+        },
+      },
+    }) + "\n");
+
+    const response = await initLine;
+    child.stdin.end();
+    assert.deepEqual(await once(child, "exit"), [0, null]);
+
+    const methods = response.result?.authMethods || [];
+    assert.equal(methods.length, 1);
+    assert.equal(methods[0].id, expectedId);
+    assert.equal(methods[0].type, "terminal");
+    assert.deepEqual(methods[0].args, ["--login"]);
+    assert.ok(methods[0]._meta?.["terminal-auth"]);
+
+    const loginProc = spawn(process.execPath, [cli, provider, "--login"], {
+      env: {
+        ...process.env,
+        CLOUD_ACP_CLAUDE_BIN: fixture,
+        CLOUD_ACP_CODEX_BIN: fixture,
+      },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    let loginOut = "";
+    loginProc.stdout.setEncoding("utf8");
+    loginProc.stdout.on("data", (chunk) => { loginOut += chunk; });
+    assert.deepEqual(await once(loginProc, "exit"), [0, null]);
+    assert.match(loginOut, new RegExp(expectedLoginOutput));
+  }
+});

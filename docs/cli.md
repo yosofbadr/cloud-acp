@@ -7,6 +7,10 @@
 cloud-acp claude
 cloud-acp codex
 
+# Run interactive terminal login (also invoked by ACP Terminal Auth)
+cloud-acp claude --login
+cloud-acp codex --login
+
 # Automated setup and diagnostics
 cloud-acp setup [--install] [--codex] [--force] [--dry-run] [--no-funnel] [--no-service] [--no-t3] [--no-skills]
 cloud-acp doctor [--cwd <path>] [--json]

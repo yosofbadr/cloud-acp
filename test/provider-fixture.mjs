@@ -9,7 +9,11 @@ const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
 const claudeId = "session_Test123";
 const args = process.argv.slice(2);
 
-if (args[0] === "exec") {
+if (args[0] === "auth" && args[1] === "login") {
+  console.log("fixture claude auth login ok");
+} else if (args[0] === "login" && args.length === 1) {
+  console.log("fixture codex login ok");
+} else if (args[0] === "exec") {
   const resumed = args.includes("resume");
   assert.deepEqual(args, resumed
     ? ["exec", "--cloud", "--json", "resume", "--", codexId, "-"]
