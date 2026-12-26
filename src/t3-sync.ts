@@ -2,18 +2,88 @@ import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { listCloudSessions, type CloudSessionInfo } from "./claude-cloud-client.js";
 import {
   claudeLink,
   defaultWorkspaceRoots,
   findLocalRepoBySlug,
   readGitOriginSlug,
   resolveRepoForSession,
-} from "./claude-transcript.mjs";
-import { listCloudSessions } from "./claude-cloud-client.mjs";
+} from "./claude-transcript.js";
+import type { SessionRecord, Sessions } from "./sessions.js";
 
 const activeStatusPattern = /\b(?:running|unread|awaiting|pending|in_progress|requires_action)\b/i;
 
-function runCommand(command, args, { env, signal, timeout = 120_000 } = {}) {
+export interface T3SyncResult {
+  remoteId: string;
+  cwd?: string | null;
+  title?: string | null;
+  threadId?: string | null;
+  action: "created" | "synced" | "unchanged" | "skipped" | "would_create" | "would_sync" | "would_discover" | "error";
+  command?: string[];
+  reason?: string;
+  error?: string;
+}
+
+export interface DiscoveredCloudSession extends CloudSessionInfo {
+  cwd: string | null;
+}
+
+export interface DiscoverCloudSessionsOptions {
+  sessions?: Sessions;
+  claudeBin?: string;
+  claudeConfigDir?: string;
+  searchRoots?: string[];
+  includeArchived?: boolean;
+  includeBridge?: boolean;
+  cwdFilter?: string;
+  upsert?: boolean;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+export interface OpenSessionInT3Options {
+  sessions: Sessions;
+  session: SessionRecord;
+  providerId?: string | null;
+  model?: string;
+  t3Bin?: string;
+  claudeBin?: string;
+  watch?: boolean;
+  dryRun?: boolean;
+  searchRoots?: string[];
+  extraPaths?: string[];
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+export interface SyncSessionsToT3Options {
+  sessions: Sessions;
+  providerId?: string;
+  model?: string;
+  t3Bin?: string;
+  claudeBin?: string;
+  cwdFilter?: string;
+  force?: boolean;
+  dryRun?: boolean;
+  searchRoots?: string[];
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+interface CommandResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runCommand(
+  command: string,
+  args: string[],
+  { env, signal, timeout = 120_000 }: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; timeout?: number } = {},
+): Promise<CommandResult> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
       rejectPromise(signal.reason ?? new Error("Aborted"));
@@ -22,12 +92,12 @@ function runCommand(command, args, { env, signal, timeout = 120_000 } = {}) {
     const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-8000); });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8000); });
     const stop = () => child.kill("SIGTERM");
-    const timer = timeout && setTimeout(stop, timeout).unref();
+    const timer = timeout ? setTimeout(stop, timeout).unref() : undefined;
     signal?.addEventListener("abort", stop, { once: true });
-    child.once("error", (error) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
       signal?.removeEventListener("abort", stop);
       clearTimeout(timer);
       if (error.code === "ENOENT") {
@@ -44,17 +114,23 @@ function runCommand(command, args, { env, signal, timeout = 120_000 } = {}) {
   });
 }
 
-function parseJsonOutput(stdout) {
+function parseJsonOutput(stdout: string): Record<string, unknown> | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
-    return JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     for (const line of trimmed.split(/\r?\n/).reverse()) {
       const candidate = line.trim();
       if (!candidate.startsWith("{")) continue;
       try {
-        return JSON.parse(candidate);
+        const parsed: unknown = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
       } catch {
         continue;
       }
@@ -63,15 +139,15 @@ function parseJsonOutput(stdout) {
   }
 }
 
-export async function detectT3ClaudeCloudProvider(env = process.env) {
+export async function detectT3ClaudeCloudProvider(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
   if (env.CLOUD_ACP_T3_PROVIDER) return env.CLOUD_ACP_T3_PROVIDER;
   const t3Home = env.T3CODE_HOME || join(homedir(), ".t3");
   const settingsPath = env.CLOUD_ACP_T3_SETTINGS || join(t3Home, "userdata", "settings.json");
   const raw = await readFile(settingsPath, "utf8").catch(() => null);
   if (!raw) return null;
-  let parsed;
+  let parsed: { providerInstances?: Record<string, { enabled?: boolean; displayName?: string }> };
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(raw) as typeof parsed;
   } catch {
     return null;
   }
@@ -87,14 +163,24 @@ export async function detectT3ClaudeCloudProvider(env = process.env) {
   return null;
 }
 
-export async function resolveSessionWorkspace(session, {
-  claudeBin = "claude",
-  searchRoots = defaultWorkspaceRoots(),
-  extraPaths = [],
-  probeRepo = true,
-  env = process.env,
-  signal,
-} = {}) {
+export async function resolveSessionWorkspace(
+  session: Pick<SessionRecord, "cwd" | "repo" | "remoteId">,
+  {
+    claudeBin = "claude",
+    searchRoots = defaultWorkspaceRoots(),
+    extraPaths = [],
+    probeRepo = true,
+    env = process.env,
+    signal,
+  }: {
+    claudeBin?: string;
+    searchRoots?: string[];
+    extraPaths?: string[];
+    probeRepo?: boolean;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{ cwd: string | null; repo: string | null }> {
   if (session.cwd) {
     const exists = await stat(session.cwd).then((s) => s.isDirectory()).catch(() => false);
     if (exists) {
@@ -126,7 +212,8 @@ export async function openSessionInT3({
   extraPaths = [],
   env = process.env,
   signal,
-} = {}) {
+}: OpenSessionInT3Options): Promise<T3SyncResult> {
+  const remoteId = session.remoteId || "";
   const resolvedModel = model || env.CLOUD_ACP_CLAUDE_MODEL || "opus";
   const targetProvider = providerId || (await detectT3ClaudeCloudProvider(env));
   if (!targetProvider && !dryRun) {
@@ -147,14 +234,14 @@ export async function openSessionInT3({
     if (resolved.repo && !session.repo) session.repo = resolved.repo;
     if (resolved.cwd) {
       session.cwd = resolved.cwd;
-      if (!session.title) session.title = `${basename(resolved.cwd)} / ${session.remoteId.slice(-8)}`;
+      if (!session.title) session.title = `${basename(resolved.cwd)} / ${remoteId.slice(-8)}`;
       await sessions.save(session);
     }
   }
 
   if (!session.cwd) {
     return {
-      remoteId: session.remoteId,
+      remoteId,
       title: session.title,
       action: "skipped",
       reason: session.repo ? `No local checkout found for ${session.repo}` : "Could not determine repository",
@@ -165,7 +252,7 @@ export async function openSessionInT3({
     const args = ["thread", "send", "--json", session.t3ThreadId, "/sync"];
     if (dryRun) {
       return {
-        remoteId: session.remoteId,
+        remoteId,
         cwd: session.cwd,
         title: session.title,
         threadId: session.t3ThreadId,
@@ -176,7 +263,7 @@ export async function openSessionInT3({
     const run = await runCommand(t3Bin, args, { env, signal, timeout: 180_000 });
     if (run.code !== 0) {
       return {
-        remoteId: session.remoteId,
+        remoteId,
         cwd: session.cwd,
         title: session.title,
         threadId: session.t3ThreadId,
@@ -187,7 +274,7 @@ export async function openSessionInT3({
     session.lastT3SyncAt = new Date().toISOString();
     await sessions.save(session);
     return {
-      remoteId: session.remoteId,
+      remoteId,
       cwd: session.cwd,
       title: session.title,
       threadId: session.t3ThreadId,
@@ -195,7 +282,7 @@ export async function openSessionInT3({
     };
   }
 
-  const title = session.title || `${basename(session.cwd)} / ${session.remoteId.slice(-8)}`;
+  const title = session.title || `${basename(session.cwd)} / ${remoteId.slice(-8)}`;
   const verb = watch || (session.status && activeStatusPattern.test(session.status)) ? "watch" : "attach";
   const args = [
     "thread", "start",
@@ -204,18 +291,20 @@ export async function openSessionInT3({
     "--title", title,
     "--json",
     session.cwd,
-    `${verb} ${session.remoteId}`,
+    `${verb} ${remoteId}`,
   ];
   if (dryRun) {
-    return { remoteId: session.remoteId, cwd: session.cwd, title, action: "would_create", command: [t3Bin, ...args] };
+    return { remoteId, cwd: session.cwd, title, action: "would_create", command: [t3Bin, ...args] };
   }
 
   const run = await runCommand(t3Bin, args, { env, signal, timeout: 180_000 });
   const parsed = parseJsonOutput(run.stdout);
-  const threadId = parsed?.threadId || parsed?.id || null;
+  const threadId = typeof parsed?.threadId === "string"
+    ? parsed.threadId
+    : (typeof parsed?.id === "string" ? parsed.id : null);
   if (run.code !== 0 || !threadId) {
     return {
-      remoteId: session.remoteId,
+      remoteId,
       cwd: session.cwd,
       title,
       action: "error",
@@ -226,7 +315,7 @@ export async function openSessionInT3({
   session.t3ProviderId = targetProvider;
   session.lastT3SyncAt = new Date().toISOString();
   await sessions.save(session);
-  return { remoteId: session.remoteId, cwd: session.cwd, title, threadId, action: "created" };
+  return { remoteId, cwd: session.cwd, title, threadId, action: "created" };
 }
 
 export async function discoverCloudSessions({
@@ -241,7 +330,12 @@ export async function discoverCloudSessions({
   timeoutMs = 20_000,
   env = process.env,
   signal,
-} = {}) {
+}: DiscoverCloudSessionsOptions = {}): Promise<{
+  cloudSessions: CloudSessionInfo[];
+  discovered: DiscoveredCloudSession[];
+  matched: DiscoveredCloudSession[];
+  unmatched: DiscoveredCloudSession[];
+}> {
   const cloudSessions = await listCloudSessions({
     claudeBin,
     claudeConfigDir,
@@ -255,20 +349,20 @@ export async function discoverCloudSessions({
   const normalizedFilter = cwdFilter ? resolve(cwdFilter) : null;
   const filterSlug = normalizedFilter ? await readGitOriginSlug(normalizedFilter).catch(() => null) : null;
   const existing = sessions ? await sessions.all() : [];
-  const extraPaths = existing.map((item) => item.cwd).filter(Boolean);
-  const repoToCwd = new Map();
+  const extraPaths = existing.map((item) => item.cwd).filter((p): p is string => Boolean(p));
+  const repoToCwd = new Map<string, string | null>();
   if (normalizedFilter && filterSlug) repoToCwd.set(filterSlug, normalizedFilter);
 
-  const discovered = [];
-  const matched = [];
-  const unmatched = [];
+  const discovered: DiscoveredCloudSession[] = [];
+  const matched: DiscoveredCloudSession[] = [];
+  const unmatched: DiscoveredCloudSession[] = [];
 
   for (const remote of cloudSessions) {
     if (filterSlug && remote.repo && remote.repo !== filterSlug) continue;
-    let cwd = null;
+    let cwd: string | null = null;
     if (remote.repo) {
       if (repoToCwd.has(remote.repo)) {
-        cwd = repoToCwd.get(remote.repo);
+        cwd = repoToCwd.get(remote.repo) ?? null;
       } else {
         cwd = await findLocalRepoBySlug(remote.repo, { searchRoots, extraPaths });
         repoToCwd.set(remote.repo, cwd);
@@ -276,7 +370,7 @@ export async function discoverCloudSessions({
     }
     if (normalizedFilter && (!cwd || resolve(cwd) !== normalizedFilter)) continue;
 
-    const item = { ...remote, cwd };
+    const item: DiscoveredCloudSession = { ...remote, cwd };
     discovered.push(item);
     if (cwd) {
       matched.push(item);
@@ -312,7 +406,7 @@ export async function syncSessionsToT3({
   searchRoots = defaultWorkspaceRoots(),
   env = process.env,
   signal,
-} = {}) {
+}: SyncSessionsToT3Options): Promise<T3SyncResult[]> {
   const resolvedModel = model || env.CLOUD_ACP_CLAUDE_MODEL || "opus";
   const targetProvider = providerId || (await detectT3ClaudeCloudProvider(env));
   if (!targetProvider && !dryRun) {
@@ -322,12 +416,13 @@ export async function syncSessionsToT3({
     );
   }
 
-  const allSessions = (await sessions.all()).filter((session) => session.remoteId);
+  const allSessions = (await sessions.all()).filter((session) => Boolean(session.remoteId));
   const normalizedFilter = cwdFilter ? resolve(cwdFilter) : null;
-  const knownPaths = allSessions.map((session) => session.cwd).filter(Boolean);
-  const results = [];
+  const knownPaths = allSessions.map((session) => session.cwd).filter((p): p is string => Boolean(p));
+  const results: T3SyncResult[] = [];
 
   for (const session of allSessions) {
+    const remoteId = session.remoteId!;
     if (!session.cwd) {
       const resolved = await resolveSessionWorkspace(session, {
         claudeBin,
@@ -339,7 +434,7 @@ export async function syncSessionsToT3({
       if (resolved.repo && !session.repo) session.repo = resolved.repo;
       if (resolved.cwd) {
         session.cwd = resolved.cwd;
-        if (!session.title) session.title = `${basename(resolved.cwd)} / ${session.remoteId.slice(-8)}`;
+        if (!session.title) session.title = `${basename(resolved.cwd)} / ${remoteId.slice(-8)}`;
         await sessions.save(session);
       }
     }
@@ -353,7 +448,7 @@ export async function syncSessionsToT3({
         (session.updatedAt || "") > (session.lastT3SyncAt || "");
       if (!shouldRefresh) {
         results.push({
-          remoteId: session.remoteId,
+          remoteId,
           cwd: session.cwd,
           title: session.title,
           threadId: session.t3ThreadId,

@@ -10,7 +10,7 @@ Set up **Cloud ACP** (`https://github.com/yosofbadr/cloud-acp`) end-to-end with 
 Check whether `cloud-acp` is installed (`command -v cloud-acp`).
 
 - If published on npm and available: install globally (`npm install -g cloud-acp`) or run via `npx -y cloud-acp`.
-- Otherwise, clone `https://github.com/yosofbadr/cloud-acp` to a local folder and run `npm ci`.
+- Otherwise, clone `https://github.com/yosofbadr/cloud-acp` to a local folder and run `npm ci && npm run build`.
 
 ## 2. Run automated local setup
 

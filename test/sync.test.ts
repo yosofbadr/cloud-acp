@@ -5,7 +5,7 @@ import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
@@ -18,16 +18,20 @@ import {
   parseClaudeTranscript,
   parseRepoSlug,
   resolveRepoForSession,
-} from "../src/claude-transcript.mjs";
-import { syncGithubCloudSessions } from "../src/github-watch.mjs";
-import { Sessions, sessionIdForRemote } from "../src/sessions.mjs";
-import { syncSessionsToT3 } from "../src/t3-sync.mjs";
+  type AssistantTranscriptEvent,
+  type ClaudeTranscript,
+  type ToolCallTranscriptEvent,
+  type ToolResultTranscriptEvent,
+} from "../dist/claude-transcript.js";
+import { syncGithubCloudSessions } from "../dist/github-watch.js";
+import { Sessions, sessionIdForRemote } from "../dist/sessions.js";
+import { syncSessionsToT3 } from "../dist/t3-sync.js";
 
 const execFile = promisify(execFileCallback);
-const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
-const fixture = fileURLToPath(new URL("./provider-fixture.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const fixture = fileURLToPath(new URL("./provider-fixture.js", import.meta.url));
 
-async function makeTempGitRepo(t, slug = "example/demo-app") {
+async function makeTempGitRepo(t: TestContext, slug = "example/demo-app"): Promise<{ root: string; repo: string }> {
   const root = await mkdtemp(join(tmpdir(), "cloud-acp-sync-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, slug.split("/")[1]);
@@ -88,7 +92,7 @@ test("parseClaudeTranscript extracts conversation events, turnComplete, and drop
     parsed.events.map((event) => event.kind),
     ["user", "tool_call", "tool_result", "thought", "assistant"],
   );
-  assert.equal(parsed.events[4].text, "FINISHED: suite exit 0");
+  assert.equal((parsed.events[4] as AssistantTranscriptEvent).text, "FINISHED: suite exit 0");
 });
 
 const TINY_PNG_BASE64 =
@@ -143,24 +147,33 @@ test("materializeTranscriptImages extracts Read/MCP images locally and strips ra
   ].join("\n");
 
   const parsed = parseClaudeTranscript(sample);
-  const transcript = await materializeTranscriptImages(
-    { remoteId: "session_01ImgTest", events: parsed.events },
-    join(root, "media"),
+  const inputTranscript: ClaudeTranscript = {
+    ...parsed,
+    remoteId: "session_01ImgTest",
+    repo: null,
+    fetchedAt: new Date().toISOString(),
+  };
+  const transcript = await materializeTranscriptImages(inputTranscript, join(root, "media"));
+
+  const readCall = transcript.events.find(
+    (e): e is ToolCallTranscriptEvent => e.kind === "tool_call" && e.toolCallId === "toolu_read1",
   );
+  const readResult = transcript.events.find(
+    (e): e is ToolResultTranscriptEvent => e.kind === "tool_result" && e.toolCallId === "toolu_read1",
+  );
+  const mcpResult = transcript.events.find(
+    (e): e is ToolResultTranscriptEvent => e.kind === "tool_result" && e.toolCallId === "toolu_mcp1",
+  );
+  const assistant = transcript.events.find((e): e is AssistantTranscriptEvent => e.kind === "assistant");
 
-  const readCall = transcript.events.find((e) => e.toolCallId === "toolu_read1" && e.kind === "tool_call");
-  const readResult = transcript.events.find((e) => e.toolCallId === "toolu_read1" && e.kind === "tool_result");
-  const mcpResult = transcript.events.find((e) => e.toolCallId === "toolu_mcp1" && e.kind === "tool_result");
-  const assistant = transcript.events.find((e) => e.kind === "assistant");
-
-  assert.ok(readCall.localImagePath);
+  assert.ok(readCall?.localImagePath);
   assert.equal(basename(readCall.localImagePath), "view-7000.png");
-  assert.equal(readResult.images.length, 1);
-  assert.equal(readResult.images[0].data, undefined);
-  assert.equal(readResult.images[0].localPath, readCall.localImagePath);
-  assert.equal(mcpResult.images.length, 1);
-  assert.equal(mcpResult.images[0].data, undefined);
-  assert.ok(assistant.text.includes(`![home](${readCall.localImagePath})`));
+  assert.equal(readResult?.images?.length, 1);
+  assert.equal(readResult?.images?.[0].data, undefined);
+  assert.equal(readResult?.images?.[0].localPath, readCall.localImagePath);
+  assert.equal(mcpResult?.images?.length, 1);
+  assert.equal(mcpResult?.images?.[0].data, undefined);
+  assert.ok(assistant?.text.includes(`![home](${readCall.localImagePath})`));
 
   const diskBytes = await readFile(readCall.localImagePath);
   assert.equal(diskBytes.toString("base64"), TINY_PNG_BASE64);
@@ -246,21 +259,27 @@ test("materializeTranscriptImages follows Bash mv/cp renames and SendUserFile re
 
   const parsed = parseClaudeTranscript(sample);
   const transcript = await materializeTranscriptImages(
-    { remoteId: "session_01AliasTest", events: parsed.events },
+    { ...parsed, remoteId: "session_01AliasTest", repo: null, fetchedAt: new Date().toISOString() },
     join(root, "media"),
   );
 
-  const beforeCall = transcript.events.find((e) => e.toolCallId === "toolu_r1" && e.kind === "tool_call");
-  const afterCall = transcript.events.find((e) => e.toolCallId === "toolu_r2" && e.kind === "tool_call");
-  const sendResult = transcript.events.find((e) => e.toolCallId === "toolu_send" && e.kind === "tool_result");
-  const assistant = transcript.events.find((e) => e.kind === "assistant");
+  const beforeCall = transcript.events.find(
+    (e): e is ToolCallTranscriptEvent => e.kind === "tool_call" && e.toolCallId === "toolu_r1",
+  );
+  const afterCall = transcript.events.find(
+    (e): e is ToolCallTranscriptEvent => e.kind === "tool_call" && e.toolCallId === "toolu_r2",
+  );
+  const sendResult = transcript.events.find(
+    (e): e is ToolResultTranscriptEvent => e.kind === "tool_result" && e.toolCallId === "toolu_send",
+  );
+  const assistant = transcript.events.find((e): e is AssistantTranscriptEvent => e.kind === "assistant");
 
-  assert.ok(beforeCall.localImagePath);
-  assert.ok(afterCall.localImagePath);
-  assert.equal(sendResult.images.length, 2);
-  assert.equal(sendResult.images[0].localPath, beforeCall.localImagePath);
-  assert.equal(sendResult.images[1].localPath, afterCall.localImagePath);
-  assert.equal(assistant.text, `![Before](${beforeCall.localImagePath})\n![After](${afterCall.localImagePath})`);
+  assert.ok(beforeCall?.localImagePath);
+  assert.ok(afterCall?.localImagePath);
+  assert.equal(sendResult?.images?.length, 2);
+  assert.equal(sendResult?.images?.[0].localPath, beforeCall.localImagePath);
+  assert.equal(sendResult?.images?.[1].localPath, afterCall.localImagePath);
+  assert.equal(assistant?.text, `![Before](${beforeCall.localImagePath})\n![After](${afterCall.localImagePath})`);
 });
 
 test("extractClaudeSessionId, extractAllClaudeSessionIds, parseRepoSlug, and compact prompt formatting", () => {
@@ -331,16 +350,19 @@ test("ACP attach, watch auto-poll, follow-up auto-poll, and session/load work en
     stdio: ["pipe", "pipe", "inherit"],
   });
   const done = once(child, "exit");
-  const updates = [];
+  const updates: acp.SessionUpdate[] = [];
   const connection = acp.client({ name: "cloud-acp-sync-test" })
     .onNotification("session/update", ({ params }) => {
       updates.push(params.update);
     })
-    .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+    .connect(acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    ));
   t.after(() => child.kill());
 
   const init = await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-  assert.equal(init.agentCapabilities.loadSession, true);
+  assert.equal(init.agentCapabilities?.loadSession, true);
 
   const { sessionId } = await connection.agent.request("session/new", {
     cwd: repo,
@@ -363,14 +385,11 @@ test("ACP attach, watch auto-poll, follow-up auto-poll, and session/load work en
   assert.ok(updates.some((u) => u.sessionUpdate === "tool_call" && u.name === "Bash"));
   assert.ok(updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"));
   assert.ok(updates.some((u) => u.sessionUpdate === "agent_thought_chunk"));
-  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.includes("FINISHED: suite exit 0")));
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("FINISHED: suite exit 0")));
 
-  // Temporary teleport transcript under CLAUDE_CONFIG_DIR/projects must be cleaned up.
   const leftovers = await readdir(join(claudeConfigDir, "projects")).catch(() => []);
   assert.deepEqual(leftovers, []);
 
-  // Follow-up in a git repo queues the prompt and auto-polls until the cloud reply arrives,
-  // without echoing the user's own prompt back.
   updates.length = 0;
   const followUpReply = [
     ...initialLines,
@@ -384,17 +403,14 @@ test("ACP attach, watch auto-poll, follow-up auto-poll, and session/load work en
     sessionId,
     prompt: [{ type: "text", text: "--follow-up" }],
   });
-  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.includes("Follow-up reply from cloud")));
-  assert.ok(!updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.includes("Cloud task")));
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("Follow-up reply from cloud")));
+  assert.ok(!updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("Cloud task")));
 
-  // session/load replays full history with user_message_chunk.
   updates.length = 0;
   await connection.agent.request("session/load", { sessionId, cwd: repo, mcpServers: [] });
-  assert.ok(updates.some((u) => u.sessionUpdate === "user_message_chunk" && u.content.text === "Run the slow test suite"));
-  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.includes("Follow-up reply from cloud")));
+  assert.ok(updates.some((u) => u.sessionUpdate === "user_message_chunk" && u.content.type === "text" && u.content.text === "Run the slow test suite"));
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("Follow-up reply from cloud")));
 
-  // Context compaction can shrink transcript length with new UUIDs; key-based delta tracking
-  // must still stream post-compaction events and materialize Read/MCP images locally.
   updates.length = 0;
   const compactedWithImages = [
     JSON.stringify({
@@ -447,16 +463,25 @@ test("ACP attach, watch auto-poll, follow-up auto-poll, and session/load work en
     sessionId,
     prompt: [{ type: "text", text: "/sync" }],
   });
-  const readCallUpdate = updates.find((u) => u.sessionUpdate === "tool_call" && u.toolCallId === "toolu_img_read");
+  const readCallUpdate = updates.find(
+    (u): u is Extract<acp.SessionUpdate, { sessionUpdate: "tool_call" }> =>
+      u.sessionUpdate === "tool_call" && u.toolCallId === "toolu_img_read",
+  );
   assert.ok(readCallUpdate?.locations?.[0]?.path);
   assert.equal(basename(readCallUpdate.locations[0].path), "shot-1.png");
-  assert.equal(readCallUpdate.rawInput.file_path, readCallUpdate.locations[0].path);
-  assert.equal(readCallUpdate.rawInput.remote_file_path, "/tmp/vm/shot-1.png");
+  const readRawInput = readCallUpdate.rawInput as Record<string, unknown>;
+  assert.equal(readRawInput.file_path, readCallUpdate.locations[0].path);
+  assert.equal(readRawInput.remote_file_path, "/tmp/vm/shot-1.png");
 
-  const mcpResultUpdate = updates.find((u) => u.sessionUpdate === "tool_call_update" && u.toolCallId === "toolu_img_mcp");
-  assert.equal(mcpResultUpdate?.rawOutput?.[0]?.type, "image");
-  assert.equal(mcpResultUpdate?.content?.[0]?.content?.type, "image");
-  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.text.includes("Post-compaction screenshot checked")));
+  const mcpResultUpdate = updates.find(
+    (u): u is Extract<acp.SessionUpdate, { sessionUpdate: "tool_call_update" }> =>
+      u.sessionUpdate === "tool_call_update" && u.toolCallId === "toolu_img_mcp",
+  );
+  const rawOutput = mcpResultUpdate?.rawOutput as Array<{ type: string }> | undefined;
+  assert.equal(rawOutput?.[0]?.type, "image");
+  const firstContent = mcpResultUpdate?.content?.[0];
+  assert.ok(firstContent && firstContent.type === "content" && firstContent.content.type === "image");
+  assert.ok(updates.some((u) => u.sessionUpdate === "agent_message_chunk" && u.content.type === "text" && u.content.text.includes("Post-compaction screenshot checked")));
 
   child.stdin.end();
   assert.deepEqual(await done, [0, null]);
@@ -490,7 +515,7 @@ if (args[1] === "start") {
   });
 
   const stored = await sessions.get(sessionIdForRemote("claude", "session_01SyncDemo"));
-  assert.equal(stored.cwd, repo);
+  assert.equal(stored?.cwd, repo);
 
   const firstSync = await syncSessionsToT3({
     sessions,
@@ -613,7 +638,10 @@ test("ACP session/new exposes Anthropic models and reasoning effort, supports se
 
   const connection = acp.client({ name: "cloud-acp-config-test" })
     .onNotification("session/update", () => {})
-    .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+    .connect(acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    ));
 
   await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
   const created = await connection.agent.request("session/new", { cwd: repo, mcpServers: [] });
@@ -622,24 +650,25 @@ test("ACP session/new exposes Anthropic models and reasoning effort, supports se
 
   const modelOpt = created.configOptions.find((o) => o.category === "model");
   const effortOpt = created.configOptions.find((o) => o.category === "thought_level");
-  assert.ok(modelOpt && modelOpt.options.some((o) => o.value === "opus") && modelOpt.options.some((o) => o.value === "sonnet"));
-  assert.ok(effortOpt && effortOpt.options.some((o) => o.value === "high") && effortOpt.options.some((o) => o.value === "max"));
+  assert.ok(modelOpt && modelOpt.type === "select");
+  assert.ok(modelOpt.options.some((o) => "value" in o && o.value === "opus") && modelOpt.options.some((o) => "value" in o && o.value === "sonnet"));
+  assert.ok(effortOpt && effortOpt.type === "select");
+  assert.ok(effortOpt.options.some((o) => "value" in o && o.value === "high") && effortOpt.options.some((o) => "value" in o && o.value === "max"));
 
   const updatedModel = await connection.agent.request("session/set_config_option", {
     sessionId: created.sessionId,
     configId: "model",
     value: "sonnet",
   });
-  assert.equal(updatedModel.configOptions.find((o) => o.id === "model").currentValue, "sonnet");
+  assert.equal(updatedModel.configOptions.find((o) => o.id === "model")?.currentValue, "sonnet");
 
   const updatedEffort = await connection.agent.request("session/set_config_option", {
     sessionId: created.sessionId,
     configId: "thought_level",
     value: "max",
   });
-  assert.equal(updatedEffort.configOptions.find((o) => o.id === "thought_level").currentValue, "max");
+  assert.equal(updatedEffort.configOptions.find((o) => o.id === "thought_level")?.currentValue, "max");
 
-  // Unstarted probe sessions must NOT leave empty JSON files on disk.
   const files = await readdir(join(stateDir, "claude")).catch(() => []);
   assert.deepEqual(files.filter((f) => f.endsWith(".json")), []);
 
@@ -662,7 +691,7 @@ test("CLI setup, setup --install --dry-run, doctor, and open --dry-run work clea
     [cli, "setup", "--install", "--dry-run", "--no-funnel", "--no-t3", "--no-skills", "--json"],
     { env: { ...process.env, CLOUD_ACP_STATE_DIR: stateDir } },
   );
-  const drySummary = JSON.parse(setupInstallDry.stdout);
+  const drySummary = JSON.parse(setupInstallDry.stdout) as { dryRun: boolean; secretFile: string };
   assert.equal(drySummary.dryRun, true);
   assert.ok(drySummary.secretFile);
 
@@ -671,7 +700,7 @@ test("CLI setup, setup --install --dry-run, doctor, and open --dry-run work clea
     [cli, "open", "https://claude.ai/code/session_01OpenDryRun", "--cwd", repo, "--title", "CI failure", "--dry-run", "--json"],
     { env: { ...process.env, CLOUD_ACP_STATE_DIR: stateDir } },
   );
-  const parsed = JSON.parse(openDry.stdout);
+  const parsed = JSON.parse(openDry.stdout) as { action: string; remoteId: string; cwd: string };
   assert.equal(parsed.action, "would_create");
   assert.equal(parsed.remoteId, "session_01OpenDryRun");
   assert.equal(parsed.cwd, repo);

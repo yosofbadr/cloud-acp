@@ -90,13 +90,41 @@ const HOOK_EVENTS = [
   { name: "PermissionRequest", timeout: 540 },
   { name: "Notification", timeout: 10 },
   { name: "Stop", timeout: 10 },
-];
+] as const;
 
-function hookCommandFor(eventName) {
+interface HookCommandConfig {
+  type?: string;
+  command?: string;
+  timeout?: number;
+}
+
+interface HookMatcherEntry {
+  hooks?: HookCommandConfig[];
+  [key: string]: unknown;
+}
+
+interface ClaudeRepoSettings {
+  hooks?: Record<string, HookMatcherEntry[]>;
+  [key: string]: unknown;
+}
+
+export interface InstallHooksResult {
+  scriptPath: string;
+  settingsPath: string;
+  events: string[];
+  gitignoreUpdated: boolean;
+  addedRules: string[];
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function hookCommandFor(eventName: string): string {
   return `node "\${CLAUDE_PROJECT_DIR:-.}/${HOOK_SCRIPT_REL_PATH}" ${eventName}`;
 }
 
-async function isGitIgnored(repoDir, relPath) {
+async function isGitIgnored(repoDir: string, relPath: string): Promise<boolean> {
   try {
     await execFile("git", ["-C", repoDir, "check-ignore", "-q", relPath], { timeout: 5_000 });
     return true;
@@ -105,20 +133,20 @@ async function isGitIgnored(repoDir, relPath) {
   }
 }
 
-async function ensureNotGitIgnored(repoDir) {
+async function ensureNotGitIgnored(repoDir: string): Promise<{ gitignoreUpdated: boolean; addedRules: string[] }> {
   const scriptIgnored = await isGitIgnored(repoDir, HOOK_SCRIPT_REL_PATH);
   const settingsIgnored = await isGitIgnored(repoDir, ".claude/settings.json");
   if (!scriptIgnored && !settingsIgnored) return { gitignoreUpdated: false, addedRules: [] };
 
   const gitignorePath = join(repoDir, ".gitignore");
-  const existing = await readFile(gitignorePath, "utf8").catch((error) => {
-    if (error.code === "ENOENT") return null;
+  const existing = await readFile(gitignorePath, "utf8").catch((error: unknown) => {
+    if (isErrnoException(error) && error.code === "ENOENT") return null;
     throw error;
   });
   if (existing === null) return { gitignoreUpdated: false, addedRules: [] };
 
   const lines = existing.split(/\r?\n/).map((line) => line.trim());
-  const needed = [];
+  const needed: string[] = [];
   if (settingsIgnored && !lines.includes("!.claude/settings.json")) {
     needed.push("!.claude/settings.json");
   }
@@ -133,7 +161,7 @@ async function ensureNotGitIgnored(repoDir) {
   return { gitignoreUpdated: true, addedRules: needed };
 }
 
-export async function installHooksInRepo(repoDir) {
+export async function installHooksInRepo(repoDir: string): Promise<InstallHooksResult> {
   const claudeDir = join(repoDir, ".claude");
   const hooksDir = join(claudeDir, "hooks");
   const scriptPath = join(repoDir, HOOK_SCRIPT_REL_PATH);
@@ -143,16 +171,18 @@ export async function installHooksInRepo(repoDir) {
   await writeFile(scriptPath, CLOUD_ACP_HOOK_SCRIPT, { mode: 0o755 });
   await chmod(scriptPath, 0o755);
 
-  let settings = {};
-  const existingText = await readFile(settingsPath, "utf8").catch((error) => {
-    if (error.code === "ENOENT") return null;
+  let settings: ClaudeRepoSettings = {};
+  const existingText = await readFile(settingsPath, "utf8").catch((error: unknown) => {
+    if (isErrnoException(error) && error.code === "ENOENT") return null;
     throw error;
   });
   if (existingText !== null) {
-    settings = JSON.parse(existingText);
+    settings = JSON.parse(existingText) as ClaudeRepoSettings;
   }
 
-  const hooks = settings.hooks && typeof settings.hooks === "object" ? { ...settings.hooks } : {};
+  const hooks: Record<string, HookMatcherEntry[]> = settings.hooks && typeof settings.hooks === "object"
+    ? { ...settings.hooks }
+    : {};
   for (const { name, timeout } of HOOK_EVENTS) {
     const command = hookCommandFor(name);
     const list = Array.isArray(hooks[name]) ? [...hooks[name]] : [];

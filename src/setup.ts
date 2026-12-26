@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { HOOK_SCRIPT_REL_PATH } from "./hooks.mjs";
+import { HOOK_SCRIPT_REL_PATH } from "./hooks.js";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
@@ -12,29 +12,97 @@ import {
   loadOrCreateRelaySecret,
   readRelaySecret,
   relaySecretPath,
-} from "./relay.mjs";
-import { Sessions } from "./sessions.mjs";
-import { detectT3ClaudeCloudProvider } from "./t3-sync.mjs";
+} from "./relay.js";
+import { Sessions } from "./sessions.js";
+import { detectT3ClaudeCloudProvider } from "./t3-sync.js";
 
 const execFile = promisify(execFileCallback);
 
 export const LAUNCHD_LABEL = "dev.cloud-acp.relay";
 export const SYSTEMD_SERVICE = "cloud-acp-relay.service";
 export const DEFAULT_FUNNEL_PORT = 10000;
+export const CLAUDE_ACCENT_COLOR = "#d97757";
 
-function packageRoot() {
+export interface RelayServiceInstallResult {
+  platform: NodeJS.Platform;
+  servicePath: string | null;
+  installed: boolean;
+  reason?: string;
+}
+
+export interface TailscaleFunnelInfo {
+  installed: boolean;
+  bin?: string;
+  capable: boolean;
+  dns?: string | null;
+  url: string | null;
+  active: boolean;
+}
+
+export interface ConfigureT3Result {
+  configured: boolean;
+  settingsPath: string;
+  providerId?: string;
+  codexProviderId?: string | null;
+  created?: boolean;
+  reason?: string;
+}
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  checks: DoctorCheck[];
+  prunedEmptySessions: number;
+  publicUrl: string | null;
+}
+
+interface T3ProviderEnvEntry {
+  name: string;
+  value: string;
+  sensitive?: boolean;
+}
+
+interface T3ProviderInstance {
+  driver?: string;
+  enabled?: boolean;
+  displayName?: string;
+  accentColor?: string;
+  config?: {
+    source?: string;
+    commandPath?: string;
+    commandArgs?: string[];
+  };
+  environment?: T3ProviderEnvEntry[];
+  [key: string]: unknown;
+}
+
+interface T3SettingsFile {
+  providerInstances?: Record<string, T3ProviderInstance>;
+  [key: string]: unknown;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function packageRoot(): string {
   return dirname(dirname(fileURLToPath(import.meta.url)));
 }
 
-export function launchdPlistPath(home = homedir()) {
+export function launchdPlistPath(home = homedir()): string {
   return join(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
 }
 
-export function systemdUnitPath(home = homedir()) {
+export function systemdUnitPath(home = homedir()): string {
   return join(home, ".config", "systemd", "user", SYSTEMD_SERVICE);
 }
 
-export async function whichBinary(name, env = process.env) {
+export async function whichBinary(name: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
   try {
     const { stdout } = await execFile("which", [name], { env, timeout: 5_000 });
     return stdout.trim().split(/\r?\n/)[0] || null;
@@ -43,7 +111,7 @@ export async function whichBinary(name, env = process.env) {
   }
 }
 
-export async function resolveClaudeBinary(env = process.env) {
+export async function resolveClaudeBinary(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   if (env.CLOUD_ACP_CLAUDE_BIN) return env.CLOUD_ACP_CLAUDE_BIN;
   const onPath = await whichBinary("claude", env);
   if (onPath) return onPath;
@@ -54,7 +122,7 @@ export async function resolveClaudeBinary(env = process.env) {
   return "claude";
 }
 
-function xmlEscape(value) {
+function xmlEscape(value: string): string {
   return String(value)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -63,7 +131,17 @@ function xmlEscape(value) {
     .replaceAll("'", "&apos;");
 }
 
-export function renderLaunchdPlist({ nodeBin, cliPath, stateRoot, port = DEFAULT_RELAY_PORT }) {
+export function renderLaunchdPlist({
+  nodeBin,
+  cliPath,
+  stateRoot,
+  port = DEFAULT_RELAY_PORT,
+}: {
+  nodeBin: string;
+  cliPath: string;
+  stateRoot: string;
+  port?: number;
+}): string {
   const logPath = join(stateRoot, "relay.log");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -99,7 +177,17 @@ export function renderLaunchdPlist({ nodeBin, cliPath, stateRoot, port = DEFAULT
 `;
 }
 
-export function renderSystemdUnit({ nodeBin, cliPath, stateRoot, port = DEFAULT_RELAY_PORT }) {
+export function renderSystemdUnit({
+  nodeBin,
+  cliPath,
+  stateRoot,
+  port = DEFAULT_RELAY_PORT,
+}: {
+  nodeBin: string;
+  cliPath: string;
+  stateRoot: string;
+  port?: number;
+}): string {
   return `[Unit]
 Description=cloud-acp local hook and approval relay
 After=network.target
@@ -119,13 +207,21 @@ WantedBy=default.target
 
 export async function installRelayService({
   nodeBin = process.execPath,
-  cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.url)),
+  cliPath = fileURLToPath(new URL("./cli.js", import.meta.url)),
   stateRoot = defaultRelayStateRoot(),
   port = DEFAULT_RELAY_PORT,
   home = homedir(),
   platform = process.platform,
   dryRun = false,
-} = {}) {
+}: {
+  nodeBin?: string;
+  cliPath?: string;
+  stateRoot?: string;
+  port?: number;
+  home?: string;
+  platform?: NodeJS.Platform;
+  dryRun?: boolean;
+} = {}): Promise<RelayServiceInstallResult> {
   await loadOrCreateRelaySecret(stateRoot);
   if (platform === "darwin") {
     const plistPath = launchdPlistPath(home);
@@ -135,7 +231,16 @@ export async function installRelayService({
       await writeFile(plistPath, content);
       const uid = typeof process.getuid === "function" ? process.getuid() : 501;
       await execFile("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { timeout: 10_000 }).catch(() => {});
-      await execFile("launchctl", ["bootstrap", `gui/${uid}`, plistPath], { timeout: 10_000 });
+      // launchd can take a moment to finish tearing down a KeepAlive job after bootout.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await execFile("launchctl", ["bootstrap", `gui/${uid}`, plistPath], { timeout: 10_000 });
+          break;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+        }
+      }
     }
     return { platform, servicePath: plistPath, installed: !dryRun };
   }
@@ -153,7 +258,13 @@ export async function installRelayService({
   return { platform, servicePath: null, installed: false, reason: `Unsupported platform for service install: ${platform}` };
 }
 
-export async function uninstallRelayService({ home = homedir(), platform = process.platform } = {}) {
+export async function uninstallRelayService({
+  home = homedir(),
+  platform = process.platform,
+}: {
+  home?: string;
+  platform?: NodeJS.Platform;
+} = {}): Promise<{ platform: NodeJS.Platform; removed: string | null }> {
   if (platform === "darwin") {
     const plistPath = launchdPlistPath(home);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
@@ -171,12 +282,18 @@ export async function uninstallRelayService({ home = homedir(), platform = proce
   return { platform, removed: null };
 }
 
-export async function detectTailscaleFunnel({ funnelPort = DEFAULT_FUNNEL_PORT, env = process.env } = {}) {
+export async function detectTailscaleFunnel({
+  funnelPort = DEFAULT_FUNNEL_PORT,
+  env = process.env,
+}: {
+  funnelPort?: number;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<TailscaleFunnelInfo> {
   const bin = await whichBinary("tailscale", env);
   if (!bin) return { installed: false, capable: false, url: null, active: false };
   try {
     const { stdout } = await execFile(bin, ["status", "--json"], { env, timeout: 8_000 });
-    const parsed = JSON.parse(stdout);
+    const parsed = JSON.parse(stdout) as { Self?: { DNSName?: string; CapMap?: Record<string, unknown> } };
     const dns = typeof parsed?.Self?.DNSName === "string" ? parsed.Self.DNSName.replace(/\.$/, "") : null;
     const capKeys = Object.keys(parsed?.Self?.CapMap || {});
     const capable = Boolean(dns && capKeys.some((k) => k === "funnel" || k.includes("/cap/funnel-ports")));
@@ -195,9 +312,13 @@ export async function configureTailscaleFunnel({
   relayPort = DEFAULT_RELAY_PORT,
   funnelPort = DEFAULT_FUNNEL_PORT,
   env = process.env,
-} = {}) {
+}: {
+  relayPort?: number;
+  funnelPort?: number;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<TailscaleFunnelInfo & { configured: boolean }> {
   const info = await detectTailscaleFunnel({ funnelPort, env });
-  if (!info.installed || !info.capable || !info.url) {
+  if (!info.installed || !info.capable || !info.url || !info.bin) {
     return { configured: false, ...info };
   }
   if (!info.active) {
@@ -210,9 +331,7 @@ export async function configureTailscaleFunnel({
   return { configured: true, ...info, active: true };
 }
 
-export const CLAUDE_ACCENT_COLOR = "#d97757";
-
-export async function resolveCodexBinary(env = process.env) {
+export async function resolveCodexBinary(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   if (env.CLOUD_ACP_CODEX_BIN) return env.CLOUD_ACP_CODEX_BIN;
   const onPath = await whichBinary("codex", env);
   return onPath || "codex";
@@ -221,25 +340,35 @@ export async function resolveCodexBinary(env = process.env) {
 export async function configureT3CodeProvider({
   t3Home = process.env.T3CODE_HOME || join(homedir(), ".t3"),
   nodeBin = process.execPath,
-  cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.url)),
+  cliPath = fileURLToPath(new URL("./cli.js", import.meta.url)),
   claudeBin,
   codexBin,
   includeCodex = false,
   relayPort = DEFAULT_RELAY_PORT,
   providerId = "acpRegistry_claude_cloud",
   dryRun = false,
-} = {}) {
+}: {
+  t3Home?: string;
+  nodeBin?: string;
+  cliPath?: string;
+  claudeBin?: string;
+  codexBin?: string;
+  includeCodex?: boolean;
+  relayPort?: number;
+  providerId?: string;
+  dryRun?: boolean;
+} = {}): Promise<ConfigureT3Result> {
   const settingsPath = join(t3Home, "userdata", "settings.json");
-  const raw = await readFile(settingsPath, "utf8").catch((error) => {
-    if (error.code === "ENOENT") return null;
+  const raw = await readFile(settingsPath, "utf8").catch((error: unknown) => {
+    if (isErrnoException(error) && error.code === "ENOENT") return null;
     throw error;
   });
   if (raw === null) {
     return { configured: false, settingsPath, reason: "T3 Code settings.json not found" };
   }
 
-  const settings = JSON.parse(raw);
-  const existingId = await detectT3ClaudeCloudProvider({ t3Home });
+  const settings = JSON.parse(raw) as T3SettingsFile;
+  const existingId = await detectT3ClaudeCloudProvider({ ...process.env, T3CODE_HOME: t3Home });
   const targetId = existingId || providerId;
   const resolvedClaude = claudeBin || (await resolveClaudeBinary());
 
@@ -247,9 +376,9 @@ export async function configureT3CodeProvider({
     ? settings.providerInstances
     : {};
   const previous = settings.providerInstances[targetId] || {};
-  const envMap = new Map(
+  const envMap = new Map<string, T3ProviderEnvEntry>(
     (Array.isArray(previous.environment) ? previous.environment : [])
-      .filter((entry) => entry && typeof entry.name === "string")
+      .filter((entry): entry is T3ProviderEnvEntry => Boolean(entry && typeof entry.name === "string"))
       .map((entry) => [entry.name, entry]),
   );
   envMap.set("CLOUD_ACP_CLAUDE_BIN", { name: "CLOUD_ACP_CLAUDE_BIN", value: resolvedClaude, sensitive: false });
@@ -270,14 +399,14 @@ export async function configureT3CodeProvider({
     environment: [...envMap.values()],
   };
 
-  let codexProviderId = null;
+  let codexProviderId: string | null = null;
   if (includeCodex) {
     codexProviderId = "acpRegistry_codex_cloud";
     const resolvedCodex = codexBin || (await resolveCodexBinary());
     const prevCodex = settings.providerInstances[codexProviderId] || {};
-    const codexEnv = new Map(
+    const codexEnv = new Map<string, T3ProviderEnvEntry>(
       (Array.isArray(prevCodex.environment) ? prevCodex.environment : [])
-        .filter((entry) => entry && typeof entry.name === "string")
+        .filter((entry): entry is T3ProviderEnvEntry => Boolean(entry && typeof entry.name === "string"))
         .map((entry) => [entry.name, entry]),
     );
     codexEnv.set("CLOUD_ACP_CODEX_BIN", { name: "CLOUD_ACP_CODEX_BIN", value: resolvedCodex, sensitive: false });
@@ -305,12 +434,16 @@ export async function installBundledSkills({
   home = homedir(),
   force = false,
   dryRun = false,
-} = {}) {
+}: {
+  home?: string;
+  force?: boolean;
+  dryRun?: boolean;
+} = {}): Promise<{ installed: string[]; skipped: string[] }> {
   const skillsSrc = join(packageRoot(), "skills");
   const skillNames = ["claude-cloud", "setup-cloud-acp"];
   const targets = [join(home, ".claude", "skills")];
-  const installed = [];
-  const skipped = [];
+  const installed: string[] = [];
+  const skipped: string[] = [];
 
   for (const base of targets) {
     for (const name of skillNames) {
@@ -340,9 +473,18 @@ export async function runDoctor({
   funnelPort = DEFAULT_FUNNEL_PORT,
   t3Home = process.env.T3CODE_HOME || join(homedir(), ".t3"),
   env = process.env,
-} = {}) {
-  const checks = [];
-  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+}: {
+  cwd?: string;
+  stateRoot?: string;
+  port?: number;
+  funnelPort?: number;
+  t3Home?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<DoctorReport> {
+  const checks: DoctorCheck[] = [];
+  const add = (name: string, ok: boolean, detail: string): void => {
+    checks.push({ name, ok, detail });
+  };
 
   const major = Number(process.versions.node.split(".")[0]);
   add("node", major >= 22, `${process.version} (${process.execPath})`);
@@ -357,15 +499,15 @@ export async function runDoctor({
   add("relay-secret", Boolean(secret), secret ? relaySecretPath(stateRoot) : "not created yet (run `cloud-acp setup --install`)");
 
   const relayBase = env.CLOUD_ACP_RELAY_URL || `http://${DEFAULT_RELAY_HOST}:${port}`;
-  let relayStatus = null;
+  let relayStatus: { ok?: boolean; subscribers?: number; pendingPermissions?: number } | null = null;
   if (secret) {
     relayStatus = await fetch(`${relayBase}/internal/status`, {
       headers: { "x-cloud-acp-secret": secret },
       signal: AbortSignal.timeout(2_500),
-    }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    }).then((r) => (r.ok ? (r.json() as Promise<NonNullable<typeof relayStatus>>) : null)).catch(() => null);
   } else {
     relayStatus = await fetch(`${relayBase}/health`, { signal: AbortSignal.timeout(2_500) })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? (r.json() as Promise<NonNullable<typeof relayStatus>>) : null))
       .catch(() => null);
   }
   add(
@@ -400,12 +542,12 @@ export async function runDoctor({
       "relay-https",
       false,
       funnel.installed && funnel.capable
-        ? `Tailscale Funnel available but not enabled (run \`cloud-acp setup --install\`)`
+        ? "Tailscale Funnel available but not enabled (run `cloud-acp setup --install`)"
         : "no public HTTPS tunnel detected (enable Tailscale Funnel or run cloudflared)",
     );
   }
 
-  const t3Provider = await detectT3ClaudeCloudProvider({ t3Home });
+  const t3Provider = await detectT3ClaudeCloudProvider({ ...env, T3CODE_HOME: t3Home });
   add("t3-provider", Boolean(t3Provider), t3Provider ? `configured (${t3Provider})` : "not configured in T3 Code");
 
   const inGit = await execFile("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 5_000 })

@@ -6,27 +6,76 @@ const DEFAULT_MAX_LIST_PAGES = 20;
 const DEFAULT_MAX_TRANSCRIPT_PAGES = 50;
 const DEFAULT_TRANSCRIPT_PAGE_LIMIT = 1000;
 
+export interface CloudSessionInfo {
+  remoteId: string;
+  title: string;
+  status: string;
+  lifecycleStatus: string | null;
+  workerStatus: string | null;
+  requiresAction: boolean;
+  environmentKind: string | null;
+  environmentId: string | null;
+  repo: string | null;
+  branch: string | null;
+  model: string | null;
+  effort: string | null;
+  updatedAt: string | null;
+  createdAt: string | null;
+  lastEventAt: string | null;
+  unread: boolean;
+  origin: string | null;
+  url: string;
+}
+
+export interface ClaudeRpcBaseOptions {
+  claudeBin?: string;
+  claudeConfigDir?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ListCloudSessionsOptions extends ClaudeRpcBaseOptions {
+  includeArchived?: boolean;
+  includeBridge?: boolean;
+  maxPages?: number;
+}
+
+export interface GetCloudSessionTranscriptOptions extends ClaudeRpcBaseOptions {
+  limit?: number;
+  maxPages?: number;
+  includeSession?: boolean;
+}
+
+export interface ClaudeCloudRpcClient {
+  request: (payload: Record<string, unknown>, options?: { timeout?: number }) => Promise<unknown>;
+  close: () => Promise<void>;
+}
+
 export class CloudControlUnsupportedError extends Error {
-  constructor(message) {
+  constructor(message: string) {
     super(message);
     this.name = "CloudControlUnsupportedError";
   }
 }
 
 export class CloudControlRequestError extends Error {
-  constructor(message) {
+  constructor(message: string) {
     super(message);
     this.name = "CloudControlRequestError";
   }
 }
 
-function claudeSessionUrl(id) {
+function claudeSessionUrl(id: string): string {
   return "https://claude.ai/code/" + id;
 }
 
 // Strip parent Claude Code session env vars so the child uses its own stored login cleanly.
-export function sanitizeClaudeRpcEnv(baseEnv = process.env, { claudeConfigDir } = {}) {
-  const out = {};
+export function sanitizeClaudeRpcEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  { claudeConfigDir }: { claudeConfigDir?: string } = {},
+): Record<string, string> {
+  const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
@@ -39,16 +88,16 @@ export function sanitizeClaudeRpcEnv(baseEnv = process.env, { claudeConfigDir } 
   return out;
 }
 
-function isObject(value) {
+function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function optString(obj, key) {
+function optString(obj: Record<string, unknown>, key: string): string | null {
   const value = obj[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-export function normalizeCloudSession(raw) {
+export function normalizeCloudSession(raw: unknown): CloudSessionInfo {
   if (!isObject(raw) || typeof raw.id !== "string" || !raw.id.trim()) {
     throw new CloudControlUnsupportedError("Cloud session record missing string id");
   }
@@ -87,7 +136,7 @@ export function normalizeCloudSession(raw) {
   };
 }
 
-function assertOkBody(body, subtype) {
+function assertOkBody(body: unknown, subtype: string): Record<string, unknown> {
   if (!isObject(body)) {
     throw new CloudControlUnsupportedError(`${subtype}: expected response object`);
   }
@@ -96,16 +145,22 @@ function assertOkBody(body, subtype) {
       throw new CloudControlUnsupportedError(`${subtype}: response missing status`);
     }
     const detail = [body.message, body.error, body.reason, body.status].find(
-      (value) => typeof value === "string" && value.trim(),
+      (value): value is string => typeof value === "string" && value.trim().length > 0,
     );
     throw new CloudControlRequestError(`${subtype}: ${detail || body.status}`);
   }
   return body;
 }
 
-function nextCursorOf(body) {
+function nextCursorOf(body: Record<string, unknown>): string | null {
   const cursor = body.next_cursor;
   return typeof cursor === "string" && cursor.trim() ? cursor.trim() : null;
+}
+
+interface PendingRpcRequest {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+  timer: NodeJS.Timeout;
 }
 
 export async function openClaudeCloudRpc({
@@ -114,7 +169,7 @@ export async function openClaudeCloudRpc({
   env = process.env,
   timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
   signal,
-} = {}) {
+}: ClaudeRpcBaseOptions = {}): Promise<ClaudeCloudRpcClient> {
   signal?.throwIfAborted();
   const childEnv = sanitizeClaudeRpcEnv(env, { claudeConfigDir });
   const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
@@ -126,11 +181,11 @@ export async function openClaudeCloudRpc({
   let stdoutBuf = "";
   let stderr = "";
   let closed = false;
-  let fatalError = null;
+  let fatalError: unknown = null;
   let reqSeq = 0;
-  const pending = new Map();
+  const pending = new Map<string, PendingRpcRequest>();
 
-  const killChild = () => {
+  const killChild = (): void => {
     if (closed) return;
     try { child.stdin.end(); } catch {}
     try { child.kill("SIGTERM"); } catch {}
@@ -141,7 +196,7 @@ export async function openClaudeCloudRpc({
     }, 3000).unref();
   };
 
-  const failPending = (error) => {
+  const failPending = (error: unknown): void => {
     fatalError ??= error;
     for (const [id, entry] of pending) {
       clearTimeout(entry.timer);
@@ -150,25 +205,25 @@ export async function openClaudeCloudRpc({
     }
   };
 
-  const onAbort = () => {
-    const err = signal.reason ?? new Error("Aborted");
+  const onAbort = (): void => {
+    const err = signal?.reason ?? new Error("Aborted");
     killChild();
     failPending(err);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
   child.stdin.on("error", () => {});
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     stderr = (stderr + chunk).slice(-4096);
   });
-  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     stdoutBuf += chunk;
-    let newlineIndex;
+    let newlineIndex: number;
     while ((newlineIndex = stdoutBuf.indexOf("\n")) !== -1) {
       const line = stdoutBuf.slice(0, newlineIndex).trim();
       stdoutBuf = stdoutBuf.slice(newlineIndex + 1);
       if (!line) continue;
-      let parsed;
+      let parsed: unknown;
       try {
         parsed = JSON.parse(line);
       } catch {
@@ -178,7 +233,7 @@ export async function openClaudeCloudRpc({
       const resp = parsed.response;
       const id = resp.request_id;
       if (typeof id !== "string" || !pending.has(id)) continue;
-      const entry = pending.get(id);
+      const entry = pending.get(id)!;
       pending.delete(id);
       clearTimeout(entry.timer);
       if (resp.subtype === "success") {
@@ -196,8 +251,8 @@ export async function openClaudeCloudRpc({
     }
   });
 
-  const exitPromise = new Promise((resolveExit) => {
-    child.once("error", (error) => {
+  const exitPromise = new Promise<void>((resolveExit) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
       closed = true;
       signal?.removeEventListener("abort", onAbort);
       const wrapped = error?.code === "ENOENT"
@@ -217,7 +272,7 @@ export async function openClaudeCloudRpc({
     });
   });
 
-  const request = (payload, { timeout = timeoutMs } = {}) => {
+  const request = (payload: Record<string, unknown>, { timeout = timeoutMs }: { timeout?: number } = {}): Promise<unknown> => {
     if (fatalError) return Promise.reject(fatalError);
     if (closed) return Promise.reject(new CloudControlUnsupportedError("claude control process is closed"));
     const id = `cloud-acp-${++reqSeq}`;
@@ -225,7 +280,7 @@ export async function openClaudeCloudRpc({
       const timer = setTimeout(() => {
         pending.delete(id);
         const err = new CloudControlUnsupportedError(
-          `claude did not answer ${payload.subtype} within ${Math.round(timeout / 1000)}s`,
+          `claude did not answer ${String(payload.subtype)} within ${Math.round(timeout / 1000)}s`,
         );
         killChild();
         failPending(err);
@@ -238,18 +293,18 @@ export async function openClaudeCloudRpc({
       } catch (error) {
         clearTimeout(timer);
         pending.delete(id);
-        rejectPromise(new CloudControlUnsupportedError(error?.message || String(error)));
+        rejectPromise(new CloudControlUnsupportedError(error instanceof Error ? error.message : String(error)));
       }
     });
   };
 
-  const close = async () => {
+  const close = async (): Promise<void> => {
     signal?.removeEventListener("abort", onAbort);
     if (closed) return;
     try { child.stdin.end(); } catch {}
     await Promise.race([
       exitPromise,
-      new Promise((resolveWait) => {
+      new Promise<void>((resolveWait) => {
         setTimeout(() => {
           killChild();
           resolveWait();
@@ -277,11 +332,11 @@ export async function listCloudSessions({
   includeArchived = false,
   includeBridge = false,
   maxPages = DEFAULT_MAX_LIST_PAGES,
-} = {}) {
+}: ListCloudSessionsOptions = {}): Promise<CloudSessionInfo[]> {
   const rpc = await openClaudeCloudRpc({ claudeBin, claudeConfigDir, env, timeoutMs, signal });
   try {
-    const rawSessions = [];
-    let cursor = null;
+    const rawSessions: unknown[] = [];
+    let cursor: string | null = null;
     for (let page = 0; page < maxPages; page += 1) {
       const body = assertOkBody(
         await rpc.request({
@@ -299,8 +354,8 @@ export async function listCloudSessions({
       if (!cursor) break;
     }
 
-    const seen = new Set();
-    const normalized = [];
+    const seen = new Set<string>();
+    const normalized: CloudSessionInfo[] = [];
     for (const row of rawSessions) {
       const session = normalizeCloudSession(row);
       if (seen.has(session.remoteId)) continue;
@@ -317,7 +372,7 @@ export async function listCloudSessions({
   }
 }
 
-function decodeSessionDetailResponse(body, fallbackId) {
+function decodeSessionDetailResponse(body: unknown, fallbackId: string): CloudSessionInfo {
   const ok = assertOkBody(body, "get_cloud_session");
   const nested = isObject(ok.session) ? ok.session : null;
   const merged = nested
@@ -332,13 +387,16 @@ function decodeSessionDetailResponse(body, fallbackId) {
   return normalizeCloudSession(merged);
 }
 
-export async function getCloudSession(sessionId, {
-  claudeBin = "claude",
-  claudeConfigDir,
-  env = process.env,
-  signal,
-  timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
-} = {}) {
+export async function getCloudSession(
+  sessionId: string,
+  {
+    claudeBin = "claude",
+    claudeConfigDir,
+    env = process.env,
+    signal,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  }: ClaudeRpcBaseOptions = {},
+): Promise<CloudSessionInfo> {
   const rpc = await openClaudeCloudRpc({ claudeBin, claudeConfigDir, env, timeoutMs, signal });
   try {
     const body = await rpc.request({ subtype: "get_cloud_session", session_id: sessionId });
@@ -348,19 +406,22 @@ export async function getCloudSession(sessionId, {
   }
 }
 
-export async function getCloudSessionTranscript(sessionId, {
-  claudeBin = "claude",
-  claudeConfigDir,
-  env = process.env,
-  signal,
-  timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
-  limit = DEFAULT_TRANSCRIPT_PAGE_LIMIT,
-  maxPages = DEFAULT_MAX_TRANSCRIPT_PAGES,
-  includeSession = true,
-} = {}) {
+export async function getCloudSessionTranscript(
+  sessionId: string,
+  {
+    claudeBin = "claude",
+    claudeConfigDir,
+    env = process.env,
+    signal,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+    limit = DEFAULT_TRANSCRIPT_PAGE_LIMIT,
+    maxPages = DEFAULT_MAX_TRANSCRIPT_PAGES,
+    includeSession = true,
+  }: GetCloudSessionTranscriptOptions = {},
+): Promise<{ session: CloudSessionInfo | null; entries: unknown[] }> {
   const rpc = await openClaudeCloudRpc({ claudeBin, claudeConfigDir, env, timeoutMs, signal });
   try {
-    let session = null;
+    let session: CloudSessionInfo | null = null;
     if (includeSession) {
       try {
         const detail = await rpc.request({ subtype: "get_cloud_session", session_id: sessionId });
@@ -370,8 +431,8 @@ export async function getCloudSessionTranscript(sessionId, {
       }
     }
 
-    const entries = [];
-    let cursor = null;
+    const entries: unknown[] = [];
+    let cursor: string | null = null;
     for (let page = 0; page < maxPages; page += 1) {
       const body = assertOkBody(
         await rpc.request({

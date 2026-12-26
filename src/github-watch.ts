@@ -6,10 +6,98 @@ import {
   findLocalRepoBySlug,
   parseRepoSlug,
   readGitOriginSlug,
-} from "./claude-transcript.mjs";
-import { openSessionInT3 } from "./t3-sync.mjs";
+} from "./claude-transcript.js";
+import type { Sessions } from "./sessions.js";
+import { openSessionInT3, type T3SyncResult } from "./t3-sync.js";
 
-function runGh(ghBin, args, { env, signal, timeout = 30_000 } = {}) {
+export type GithubSessionSource = "commit-status" | "check-run" | "workflow-log" | "issue";
+
+export interface DiscoveredGithubSession {
+  remoteId: string;
+  repo: string;
+  url: string;
+  title: string;
+  status: string;
+  source: GithubSessionSource;
+  updatedAt?: string;
+}
+
+export interface DiscoverGithubOptions {
+  repo?: string;
+  workflow?: string;
+  failuresOnly?: boolean;
+  includeIssues?: boolean;
+  limit?: number;
+  ghBin?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+export interface SyncGithubOptions extends DiscoverGithubOptions {
+  sessions: Sessions;
+  cwd?: string;
+  openInT3?: boolean;
+  providerId?: string;
+  model?: string;
+  dryRun?: boolean;
+  t3Bin?: string;
+  claudeBin?: string;
+  searchRoots?: string[];
+}
+
+export interface SyncGithubItemResult {
+  remoteId: string;
+  title?: string | null;
+  source: GithubSessionSource;
+  threadId?: string | null;
+  cwd?: string | null;
+  action: T3SyncResult["action"] | "registered" | "seen" | "already_open";
+  reason?: string;
+  error?: string;
+  command?: string[];
+}
+
+interface GhRunRow {
+  databaseId: number;
+  displayTitle?: string;
+  workflowName?: string;
+  status?: string;
+  conclusion?: string;
+  headSha?: string;
+  headBranch?: string;
+  url?: string;
+  createdAt?: string;
+}
+
+interface GhCommitStatus {
+  state?: string;
+  context?: string;
+  target_url?: string;
+  description?: string;
+  updated_at?: string;
+}
+
+interface GhCheckRun {
+  name?: string;
+  status?: string;
+  conclusion?: string;
+  details_url?: string;
+  started_at?: string;
+  output?: { title?: string; summary?: string };
+}
+
+interface GhIssueRow {
+  number: number;
+  title: string;
+  body?: string;
+  updatedAt?: string;
+}
+
+function runGh(
+  ghBin: string,
+  args: string[],
+  { env, signal, timeout = 30_000 }: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; timeout?: number } = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
       rejectPromise(signal.reason ?? new Error("Aborted"));
@@ -18,12 +106,12 @@ function runGh(ghBin, args, { env, signal, timeout = 30_000 } = {}) {
     const child = spawn(ghBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4000); });
     const stop = () => child.kill("SIGTERM");
-    const timer = timeout && setTimeout(stop, timeout).unref();
+    const timer = timeout ? setTimeout(stop, timeout).unref() : undefined;
     signal?.addEventListener("abort", stop, { once: true });
-    child.once("error", (error) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
       signal?.removeEventListener("abort", stop);
       clearTimeout(timer);
       if (error.code === "ENOENT") {
@@ -40,9 +128,9 @@ function runGh(ghBin, args, { env, signal, timeout = 30_000 } = {}) {
   });
 }
 
-function safeJson(text, fallback) {
+function safeJson<T>(text: string, fallback: T): T {
   try {
-    return JSON.parse(text);
+    return JSON.parse(text) as T;
   } catch {
     return fallback;
   }
@@ -57,14 +145,17 @@ export async function discoverGithubCloudSessions({
   ghBin = "gh",
   env = process.env,
   signal,
-} = {}) {
+}: DiscoverGithubOptions = {}): Promise<{ repo: string; discovered: DiscoveredGithubSession[] }> {
   const slug = parseRepoSlug(repo || "") || (await readGitOriginSlug(process.cwd()));
   if (!slug) {
     throw new Error("Specify a GitHub repository (<owner/repo>) or run inside a checkout with a GitHub origin.");
   }
 
-  const found = new Map();
-  const record = (remoteId, meta) => {
+  const found = new Map<string, DiscoveredGithubSession>();
+  const record = (
+    remoteId: string,
+    meta: Pick<DiscoveredGithubSession, "title" | "status" | "source" | "updatedAt">,
+  ): void => {
     if (!found.has(remoteId)) {
       found.set(remoteId, { remoteId, repo: slug, url: claudeLink(remoteId), ...meta });
     }
@@ -83,9 +174,9 @@ export async function discoverGithubCloudSessions({
   if (listRes.code !== 0) {
     throw new Error(`gh run list failed: ${(listRes.stderr || listRes.stdout).trim()}`);
   }
-  const runs = safeJson(listRes.stdout, []);
+  const runs = safeJson<GhRunRow[]>(listRes.stdout, []);
 
-  const checkedShas = new Set();
+  const checkedShas = new Set<string>();
   for (const run of Array.isArray(runs) ? runs : []) {
     if (run.headSha && !checkedShas.has(run.headSha)) {
       checkedShas.add(run.headSha);
@@ -95,14 +186,14 @@ export async function discoverGithubCloudSessions({
         { env, signal },
       );
       if (statusRes.code === 0) {
-        const statuses = safeJson(statusRes.stdout, []);
+        const statuses = safeJson<GhCommitStatus[]>(statusRes.stdout, []);
         for (const st of Array.isArray(statuses) ? statuses : []) {
           if (failuresOnly && st.state !== "failure" && st.state !== "error") continue;
           const ids = extractAllClaudeSessionIds(`${st.target_url || ""}\n${st.description || ""}`);
           for (const id of ids) {
             record(id, {
-              title: st.context ? `CI: ${st.context}` : `CI: ${run.workflowName || run.displayTitle}`,
-              status: st.state === "pending" ? "Running" : st.state,
+              title: st.context ? `CI: ${st.context}` : `CI: ${run.workflowName || run.displayTitle || ""}`,
+              status: st.state === "pending" ? "Running" : (st.state || "unknown"),
               source: "commit-status",
               updatedAt: st.updated_at || run.createdAt,
             });
@@ -116,14 +207,14 @@ export async function discoverGithubCloudSessions({
         { env, signal },
       );
       if (checkRes.code === 0) {
-        const payload = safeJson(checkRes.stdout, {});
+        const payload = safeJson<{ check_runs?: GhCheckRun[] }>(checkRes.stdout, {});
         for (const cr of Array.isArray(payload?.check_runs) ? payload.check_runs : []) {
           if (failuresOnly && cr.conclusion !== "failure" && cr.conclusion !== "timed_out") continue;
           const blob = `${cr.details_url || ""}\n${cr.output?.title || ""}\n${cr.output?.summary || ""}`;
           for (const id of extractAllClaudeSessionIds(blob)) {
             record(id, {
-              title: cr.name ? `CI: ${cr.name}` : `CI: ${run.workflowName || run.displayTitle}`,
-              status: cr.status === "in_progress" ? "Running" : (cr.conclusion || cr.status),
+              title: cr.name ? `CI: ${cr.name}` : `CI: ${run.workflowName || run.displayTitle || ""}`,
+              status: cr.status === "in_progress" ? "Running" : (cr.conclusion || cr.status || "unknown"),
               source: "check-run",
               updatedAt: cr.started_at || run.createdAt,
             });
@@ -143,7 +234,7 @@ export async function discoverGithubCloudSessions({
         for (const id of extractAllClaudeSessionIds(logRes.stdout)) {
           record(id, {
             title: `CI: ${run.workflowName || run.displayTitle || run.databaseId}`,
-            status: run.conclusion || run.status,
+            status: run.conclusion || run.status || "completed",
             source: "workflow-log",
             updatedAt: run.createdAt,
           });
@@ -159,7 +250,7 @@ export async function discoverGithubCloudSessions({
       { env, signal },
     );
     if (issueRes.code === 0) {
-      const issues = safeJson(issueRes.stdout, []);
+      const issues = safeJson<GhIssueRow[]>(issueRes.stdout, []);
       for (const issue of Array.isArray(issues) ? issues : []) {
         for (const id of extractAllClaudeSessionIds(issue.body || "")) {
           record(id, {
@@ -194,7 +285,7 @@ export async function syncGithubCloudSessions({
   searchRoots = defaultWorkspaceRoots(),
   env = process.env,
   signal,
-} = {}) {
+}: SyncGithubOptions): Promise<{ repo: string; discoveredCount: number; results: SyncGithubItemResult[] }> {
   const { repo: slug, discovered } = await discoverGithubCloudSessions({
     repo,
     workflow,
@@ -207,7 +298,7 @@ export async function syncGithubCloudSessions({
   });
 
   const resolvedCwd = cwd || (await findLocalRepoBySlug(slug, { searchRoots }));
-  const results = [];
+  const results: SyncGithubItemResult[] = [];
 
   for (const item of discovered) {
     const existing = await sessions.findByRemoteId(item.remoteId);

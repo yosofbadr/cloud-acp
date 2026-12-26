@@ -1,9 +1,9 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseRepoSlug } from "./claude-transcript.mjs";
+import { parseRepoSlug } from "./claude-transcript.js";
 
 export const DEFAULT_RELAY_HOST = "127.0.0.1";
 export const DEFAULT_RELAY_PORT = 47891;
@@ -13,15 +13,124 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_BUFFERED_EVENTS_PER_SESSION = 200;
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 
-export function defaultRelayStateRoot(env = process.env) {
+export interface RelayEvent {
+  id: string;
+  receivedAt: string;
+  hookEvent: string | null;
+  vmSessionId: string | null;
+  remoteId: string | null;
+  repo: string | null;
+  branch: string | null;
+  baseRef: string | null;
+  cwd: string | null;
+  model: string | null;
+  permissionMode: string | null;
+  toolName: string | null;
+  toolInput: unknown;
+  toolUseId: string | null;
+  toolResponse: unknown;
+  toolError: string | null;
+  isInterrupt: boolean;
+  permissionSuggestions: unknown[] | null;
+  lastAssistantMessage: string | null;
+  prompt: string | null;
+  notificationType: string | null;
+  title: string | null;
+  message: string | null;
+}
+
+export interface RelayPermissionRequest extends RelayEvent {
+  requestId: string;
+}
+
+export interface RelaySubscriberMatch {
+  all?: boolean;
+  repo?: string | null;
+  branch?: string | null;
+  vmSessionId?: string | null;
+  remoteId?: string | null;
+}
+
+export interface KnownRelaySession {
+  vmSessionId: string;
+  remoteId: string | null;
+  repo: string | null;
+  branch: string | null;
+  baseRef: string | null;
+  lastEvent: string | null;
+  lastSeenMs: number;
+}
+
+export interface RelayServerOptions {
+  secret: string;
+  permissionTimeoutMs?: number;
+  noSubscriberGraceMs?: number;
+}
+
+export interface RelayServerHandle {
+  server: Server;
+  closeAll: () => void;
+  getStats: () => { subscribers: number; pendingPermissions: number; sessions: number };
+}
+
+export interface RelayClientOptions {
+  relayUrl?: string;
+  secret?: string;
+  match?: RelaySubscriberMatch;
+  onEvent?: (event: RelayEvent) => void | Promise<void>;
+  onPermissionRequest?: (req: RelayPermissionRequest) => void | Promise<void>;
+  signal?: AbortSignal;
+}
+
+export interface RelayClient {
+  subscriberId: string;
+  updateMatch: (patch: Partial<RelaySubscriberMatch>) => Promise<boolean>;
+  decide: (
+    requestId: string,
+    decision: "allow" | "deny" | "fallback",
+    options?: { updatedPermissions?: unknown[]; message?: string },
+  ) => Promise<boolean>;
+  close: () => Promise<void>;
+}
+
+interface RelaySubscriber {
+  id: string;
+  res: ServerResponse;
+  match: RelaySubscriberMatch;
+  sentEventIds: Set<string>;
+}
+
+interface PendingPermission {
+  requestId: string;
+  event: RelayEvent;
+  res: ServerResponse;
+  deliveredTo: Set<string>;
+  graceTimer: NodeJS.Timeout | null;
+  timeoutTimer: NodeJS.Timeout | null;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function defaultRelayStateRoot(env: NodeJS.ProcessEnv = process.env): string {
   return env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
 }
 
-export function relaySecretPath(stateRoot = defaultRelayStateRoot()) {
+export function relaySecretPath(stateRoot = defaultRelayStateRoot()): string {
   return join(stateRoot, "relay-secret");
 }
 
-export async function readRelaySecret(stateRoot = defaultRelayStateRoot(), env = process.env) {
+export async function readRelaySecret(
+  stateRoot = defaultRelayStateRoot(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
   if (typeof env.CLOUD_ACP_HOOK_SECRET === "string" && env.CLOUD_ACP_HOOK_SECRET.trim()) {
     return env.CLOUD_ACP_HOOK_SECRET.trim();
   }
@@ -29,7 +138,10 @@ export async function readRelaySecret(stateRoot = defaultRelayStateRoot(), env =
   return raw.trim() || null;
 }
 
-export async function loadOrCreateRelaySecret(stateRoot = defaultRelayStateRoot(), env = process.env) {
+export async function loadOrCreateRelaySecret(
+  stateRoot = defaultRelayStateRoot(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
   const existing = await readRelaySecret(stateRoot, env);
   if (existing) return existing;
   await mkdir(stateRoot, { recursive: true, mode: 0o700 });
@@ -39,14 +151,14 @@ export async function loadOrCreateRelaySecret(stateRoot = defaultRelayStateRoot(
     await writeFile(destination, generated + "\n", { mode: 0o600, flag: "wx" });
     return generated;
   } catch (error) {
-    if (error.code === "EEXIST") {
+    if (isErrnoException(error) && error.code === "EEXIST") {
       return (await readFile(destination, "utf8")).trim();
     }
     throw error;
   }
 }
 
-function secretsMatch(provided, expected) {
+function secretsMatch(provided: unknown, expected: unknown): boolean {
   if (typeof provided !== "string" || typeof expected !== "string" || !provided || !expected) {
     return false;
   }
@@ -56,11 +168,11 @@ function secretsMatch(provided, expected) {
   return timingSafeEqual(a, b);
 }
 
-function isLoopbackAddress(address) {
+function isLoopbackAddress(address: string | undefined): boolean {
   return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
 }
 
-function isDirectLocalRequest(req) {
+function isDirectLocalRequest(req: IncomingMessage): boolean {
   if (!isLoopbackAddress(req.socket?.remoteAddress)) return false;
   // Reject proxied tunnel requests (Tailscale Funnel, Cloudflare Tunnel, etc.) on internal routes.
   for (const header of [
@@ -75,22 +187,23 @@ function isDirectLocalRequest(req) {
   return true;
 }
 
-async function readJsonBody(req) {
-  const chunks = [];
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
-    total += chunk.length;
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.length;
     if (total > MAX_BODY_BYTES) {
       throw new Error("Payload too large");
     }
-    chunks.push(chunk);
+    chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
-  return JSON.parse(text);
+  return asRecord(JSON.parse(text));
 }
 
-function sendJson(res, status, body) {
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
   if (res.writableEnded) return;
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -101,20 +214,24 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-function normalizeHookPayload(raw, fallbackEvent = null) {
-  const input = raw?.input && typeof raw.input === "object" ? raw.input : raw;
-  const repo = parseRepoSlug(raw?.repo || raw?.remote || "");
-  const branch = typeof raw?.branch === "string" && raw.branch.trim()
+function normalizeHookPayload(raw: Record<string, unknown>, fallbackEvent: string | null = null): RelayEvent {
+  const input = raw.input && typeof raw.input === "object" && !Array.isArray(raw.input)
+    ? asRecord(raw.input)
+    : raw;
+  const repo = parseRepoSlug(
+    typeof raw.repo === "string" ? raw.repo : (typeof raw.remote === "string" ? raw.remote : ""),
+  );
+  const branch = typeof raw.branch === "string" && raw.branch.trim()
     ? raw.branch.trim()
-    : (typeof raw?.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null);
-  const baseRef = typeof raw?.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null;
-  const vmSessionId = typeof input?.session_id === "string" && input.session_id.trim()
+    : (typeof raw.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null);
+  const baseRef = typeof raw.baseRef === "string" && raw.baseRef.trim() ? raw.baseRef.trim() : null;
+  const vmSessionId = typeof input.session_id === "string" && input.session_id.trim()
     ? input.session_id.trim()
-    : (typeof raw?.vmSessionId === "string" ? raw.vmSessionId.trim() : null);
-  const remoteId = typeof raw?.remoteId === "string" && raw.remoteId.trim() ? raw.remoteId.trim() : null;
-  const hookEvent = typeof input?.hook_event_name === "string"
+    : (typeof raw.vmSessionId === "string" ? raw.vmSessionId.trim() : null);
+  const remoteId = typeof raw.remoteId === "string" && raw.remoteId.trim() ? raw.remoteId.trim() : null;
+  const hookEvent = typeof input.hook_event_name === "string"
     ? input.hook_event_name
-    : (typeof raw?.hookEvent === "string" ? raw.hookEvent : fallbackEvent);
+    : (typeof raw.hookEvent === "string" ? raw.hookEvent : fallbackEvent);
 
   return {
     id: randomUUID(),
@@ -125,25 +242,29 @@ function normalizeHookPayload(raw, fallbackEvent = null) {
     repo,
     branch,
     baseRef,
-    cwd: typeof input?.cwd === "string" ? input.cwd : null,
-    model: typeof input?.model === "string" ? input.model : null,
-    permissionMode: typeof input?.permission_mode === "string" ? input.permission_mode : null,
-    toolName: typeof input?.tool_name === "string" ? input.tool_name : null,
-    toolInput: input?.tool_input ?? null,
-    toolUseId: typeof input?.tool_use_id === "string" ? input.tool_use_id : null,
-    toolResponse: input?.tool_response ?? null,
-    toolError: typeof input?.error === "string" ? input.error : null,
-    isInterrupt: Boolean(input?.is_interrupt),
-    permissionSuggestions: Array.isArray(input?.permission_suggestions) ? input.permission_suggestions : null,
-    lastAssistantMessage: typeof input?.last_assistant_message === "string" ? input.last_assistant_message : null,
-    prompt: typeof input?.prompt === "string" ? input.prompt : null,
-    notificationType: typeof input?.notification_type === "string" ? input.notification_type : null,
-    title: typeof input?.title === "string" ? input.title : null,
-    message: typeof input?.message === "string" ? input.message : null,
+    cwd: typeof input.cwd === "string" ? input.cwd : null,
+    model: typeof input.model === "string" ? input.model : null,
+    permissionMode: typeof input.permission_mode === "string" ? input.permission_mode : null,
+    toolName: typeof input.tool_name === "string" ? input.tool_name : null,
+    toolInput: input.tool_input ?? null,
+    toolUseId: typeof input.tool_use_id === "string" ? input.tool_use_id : null,
+    toolResponse: input.tool_response ?? null,
+    toolError: typeof input.error === "string" ? input.error : null,
+    isInterrupt: Boolean(input.is_interrupt),
+    permissionSuggestions: Array.isArray(input.permission_suggestions) ? input.permission_suggestions : null,
+    lastAssistantMessage: typeof input.last_assistant_message === "string" ? input.last_assistant_message : null,
+    prompt: typeof input.prompt === "string" ? input.prompt : null,
+    notificationType: typeof input.notification_type === "string" ? input.notification_type : null,
+    title: typeof input.title === "string" ? input.title : null,
+    message: typeof input.message === "string" ? input.message : null,
   };
 }
 
-export function eventMatchesSubscriber(event, match, knownSessions) {
+export function eventMatchesSubscriber(
+  event: RelayEvent,
+  match: RelaySubscriberMatch | null | undefined,
+  knownSessions?: Map<string, KnownRelaySession>,
+): boolean {
   if (!match) return false;
   if (match.all === true) return true;
   if (match.remoteId && event.remoteId && match.remoteId === event.remoteId) return true;
@@ -161,7 +282,7 @@ export function eventMatchesSubscriber(event, match, knownSessions) {
   return false;
 }
 
-function writeSse(res, eventName, data) {
+function writeSse(res: ServerResponse, eventName: string, data: unknown): boolean {
   if (res.writableEnded || res.destroyed) return false;
   try {
     res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -175,15 +296,15 @@ export function createRelayServer({
   secret,
   permissionTimeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
   noSubscriberGraceMs = NO_SUBSCRIBER_GRACE_MS,
-} = {}) {
+}: RelayServerOptions): RelayServerHandle {
   if (!secret) throw new Error("Relay server requires a non-empty secret");
 
-  const subscribers = new Map();
-  const pendingPermissions = new Map();
-  const knownSessions = new Map();
-  const eventBuffers = new Map();
+  const subscribers = new Map<string, RelaySubscriber>();
+  const pendingPermissions = new Map<string, PendingPermission>();
+  const knownSessions = new Map<string, KnownRelaySession>();
+  const eventBuffers = new Map<string, RelayEvent[]>();
 
-  function pruneOldSessions() {
+  function pruneOldSessions(): void {
     const cutoff = Date.now() - SESSION_TTL_MS;
     for (const [id, meta] of knownSessions.entries()) {
       if (meta.lastSeenMs < cutoff) {
@@ -193,16 +314,16 @@ export function createRelayServer({
     }
   }
 
-  function rememberSession(event) {
+  function rememberSession(event: RelayEvent): void {
     if (!event.vmSessionId) return;
-    const prev = knownSessions.get(event.vmSessionId) || {};
+    const prev = knownSessions.get(event.vmSessionId);
     knownSessions.set(event.vmSessionId, {
       vmSessionId: event.vmSessionId,
-      remoteId: event.remoteId || prev.remoteId || null,
-      repo: event.repo || prev.repo || null,
-      branch: event.branch || prev.branch || null,
-      baseRef: event.baseRef || prev.baseRef || null,
-      lastEvent: event.hookEvent || prev.lastEvent || null,
+      remoteId: event.remoteId || prev?.remoteId || null,
+      repo: event.repo || prev?.repo || null,
+      branch: event.branch || prev?.branch || null,
+      baseRef: event.baseRef || prev?.baseRef || null,
+      lastEvent: event.hookEvent || prev?.lastEvent || null,
       lastSeenMs: Date.now(),
     });
     const list = eventBuffers.get(event.vmSessionId) || [];
@@ -213,8 +334,8 @@ export function createRelayServer({
     eventBuffers.set(event.vmSessionId, list);
   }
 
-  function matchingSubscribers(event) {
-    const matched = [];
+  function matchingSubscribers(event: RelayEvent): RelaySubscriber[] {
+    const matched: RelaySubscriber[] = [];
     for (const sub of subscribers.values()) {
       if (eventMatchesSubscriber(event, sub.match, knownSessions)) {
         matched.push(sub);
@@ -223,22 +344,22 @@ export function createRelayServer({
     return matched;
   }
 
-  function resolvePermission(requestId, responseBody) {
+  function resolvePermission(requestId: string, responseBody: unknown): boolean {
     const pending = pendingPermissions.get(requestId);
     if (!pending) return false;
     pendingPermissions.delete(requestId);
-    clearTimeout(pending.timeoutTimer);
-    clearTimeout(pending.graceTimer);
+    if (pending.timeoutTimer) clearTimeout(pending.timeoutTimer);
+    if (pending.graceTimer) clearTimeout(pending.graceTimer);
     sendJson(pending.res, 200, responseBody);
     return true;
   }
 
-  function deliverPendingPermissionsTo(sub) {
+  function deliverPendingPermissionsTo(sub: RelaySubscriber): void {
     for (const pending of pendingPermissions.values()) {
       if (pending.deliveredTo.has(sub.id)) continue;
       if (!eventMatchesSubscriber(pending.event, sub.match, knownSessions)) continue;
       pending.deliveredTo.add(sub.id);
-      clearTimeout(pending.graceTimer);
+      if (pending.graceTimer) clearTimeout(pending.graceTimer);
       writeSse(sub.res, "permission_request", {
         requestId: pending.requestId,
         ...pending.event,
@@ -246,7 +367,7 @@ export function createRelayServer({
     }
   }
 
-  function replayBufferedEventsTo(sub) {
+  function replayBufferedEventsTo(sub: RelaySubscriber): void {
     for (const list of eventBuffers.values()) {
       for (const event of list) {
         if (sub.sentEventIds.has(event.id)) continue;
@@ -257,13 +378,13 @@ export function createRelayServer({
     }
   }
 
-  function checkHookAuth(req) {
+  function checkHookAuth(req: IncomingMessage): boolean {
     const auth = req.headers.authorization || "";
     const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     return secretsMatch(provided, secret);
   }
 
-  function checkLocalAuth(req) {
+  function checkLocalAuth(req: IncomingMessage): boolean {
     if (!isDirectLocalRequest(req)) return false;
     const provided = typeof req.headers["x-cloud-acp-secret"] === "string"
       ? req.headers["x-cloud-acp-secret"].trim()
@@ -285,11 +406,11 @@ export function createRelayServer({
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
-      let raw;
+      let raw: Record<string, unknown>;
       try {
         raw = await readJsonBody(req);
       } catch (error) {
-        sendJson(res, 400, { error: error.message });
+        sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         return;
       }
       pruneOldSessions();
@@ -308,11 +429,11 @@ export function createRelayServer({
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
-      let raw;
+      let raw: Record<string, unknown>;
       try {
         raw = await readJsonBody(req);
       } catch (error) {
-        sendJson(res, 400, { error: error.message });
+        sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         return;
       }
       pruneOldSessions();
@@ -321,7 +442,7 @@ export function createRelayServer({
 
       const requestId = randomUUID();
       const matched = matchingSubscribers(event);
-      const pending = {
+      const pending: PendingPermission = {
         requestId,
         event,
         res,
@@ -334,8 +455,8 @@ export function createRelayServer({
       req.once("close", () => {
         if (!res.writableEnded) {
           pendingPermissions.delete(requestId);
-          clearTimeout(pending.timeoutTimer);
-          clearTimeout(pending.graceTimer);
+          if (pending.timeoutTimer) clearTimeout(pending.timeoutTimer);
+          if (pending.graceTimer) clearTimeout(pending.graceTimer);
         }
       });
 
@@ -378,7 +499,7 @@ export function createRelayServer({
 
       if (req.method === "GET" && path === "/internal/stream") {
         const subscriberId = url.searchParams.get("subscriberId") || randomUUID();
-        const match = {
+        const match: RelaySubscriberMatch = {
           all: url.searchParams.get("all") === "1",
           repo: parseRepoSlug(url.searchParams.get("repo") || "") || null,
           branch: url.searchParams.get("branch") || null,
@@ -390,7 +511,7 @@ export function createRelayServer({
           "cache-control": "no-cache, no-transform",
           connection: "keep-alive",
         });
-        const sub = { id: subscriberId, res, match, sentEventIds: new Set() };
+        const sub: RelaySubscriber = { id: subscriberId, res, match, sentEventIds: new Set() };
         subscribers.set(subscriberId, sub);
         writeSse(res, "ready", { subscriberId });
 
@@ -421,14 +542,15 @@ export function createRelayServer({
       }
 
       if (req.method === "POST" && path === "/internal/watch") {
-        let body;
+        let body: Record<string, unknown>;
         try {
           body = await readJsonBody(req);
         } catch (error) {
-          sendJson(res, 400, { error: error.message });
+          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
           return;
         }
-        const sub = subscribers.get(body.subscriberId);
+        const subscriberId = typeof body.subscriberId === "string" ? body.subscriberId : "";
+        const sub = subscribers.get(subscriberId);
         if (!sub) {
           sendJson(res, 404, { error: "Subscriber not found" });
           return;
@@ -444,20 +566,23 @@ export function createRelayServer({
       }
 
       if (req.method === "POST" && path === "/internal/decide") {
-        let body;
+        let body: Record<string, unknown>;
         try {
           body = await readJsonBody(req);
         } catch (error) {
-          sendJson(res, 400, { error: error.message });
+          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
           return;
         }
-        const { requestId, decision, updatedPermissions, message } = body;
+        const requestId = typeof body.requestId === "string" ? body.requestId : "";
+        const decision = typeof body.decision === "string" ? body.decision : "";
+        const updatedPermissions = body.updatedPermissions;
+        const message = body.message;
         if (!requestId || !pendingPermissions.has(requestId)) {
           sendJson(res, 404, { error: "Pending permission not found" });
           return;
         }
         if (decision === "allow") {
-          const decisionObj = { behavior: "allow" };
+          const decisionObj: Record<string, unknown> = { behavior: "allow" };
           if (Array.isArray(updatedPermissions) && updatedPermissions.length > 0) {
             decisionObj.updatedPermissions = updatedPermissions;
           }
@@ -488,7 +613,7 @@ export function createRelayServer({
     sendJson(res, 404, { error: "Not found" });
   });
 
-  const closeAll = () => {
+  const closeAll = (): void => {
     for (const requestId of [...pendingPermissions.keys()]) {
       resolvePermission(requestId, {});
     }
@@ -516,7 +641,7 @@ export async function connectRelayClient({
   onEvent,
   onPermissionRequest,
   signal,
-} = {}) {
+}: RelayClientOptions = {}): Promise<RelayClient | null> {
   if (!relayUrl || !secret) return null;
 
   const base = relayUrl.replace(/\/+$/, "");
@@ -531,7 +656,7 @@ export async function connectRelayClient({
   const onAbort = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", onAbort, { once: true });
 
-  let response;
+  let response: Response;
   try {
     const connectTimer = setTimeout(() => controller.abort(new Error("Relay connect timeout")), 2500);
     try {
@@ -557,24 +682,24 @@ export async function connectRelayClient({
   let buffer = "";
   let closed = false;
 
-  const dispatchFrame = (frameText) => {
+  const dispatchFrame = (frameText: string): void => {
     let eventName = "message";
-    const dataLines = [];
+    const dataLines: string[] = [];
     for (const line of frameText.split(/\r?\n/)) {
       if (line.startsWith("event:")) eventName = line.slice(6).trim();
       else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
     }
     if (dataLines.length === 0) return;
-    let data;
+    let data: unknown;
     try {
       data = JSON.parse(dataLines.join("\n"));
     } catch {
       return;
     }
     if (eventName === "hook_event") {
-      Promise.resolve(onEvent?.(data)).catch(() => {});
+      Promise.resolve(onEvent?.(data as RelayEvent)).catch(() => {});
     } else if (eventName === "permission_request") {
-      Promise.resolve(onPermissionRequest?.(data)).catch(() => {});
+      Promise.resolve(onPermissionRequest?.(data as RelayPermissionRequest)).catch(() => {});
     }
   };
 
@@ -584,7 +709,7 @@ export async function connectRelayClient({
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        let boundary;
+        let boundary: number;
         while ((boundary = buffer.indexOf("\n\n")) !== -1) {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);

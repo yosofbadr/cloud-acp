@@ -29,7 +29,7 @@ if (args[0] === "auth" && args[1] === "login") {
 
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  const send = (event) => console.log(JSON.stringify(event));
+  const send = (event: unknown): void => console.log(JSON.stringify(event));
   send({ type: "thread.started", thread_id: codexId });
   send({ type: "item.completed", item: { type: "agent_message", text: (resumed ? "Resumed: " : "Started: ") + input } });
   if (input === "Wait for cancellation") {
@@ -130,7 +130,7 @@ if (args[0] === "auth" && args[1] === "login") {
   } else {
     let buf = "";
     process.stdin.setEncoding("utf8");
-    const respond = (id, subtype, payload) => {
+    const respond = (id: string, subtype: "success" | "error", payload: unknown): void => {
       console.log(JSON.stringify({
         type: "control_response",
         response: subtype === "success"
@@ -138,7 +138,22 @@ if (args[0] === "auth" && args[1] === "login") {
           : { request_id: id, subtype: "error", error: payload },
       }));
     };
-    const defaultSessions = [
+    interface FixtureSession {
+      id: string;
+      title: string;
+      status: string;
+      lifecycle_status: string;
+      worker_status: string;
+      environment_kind: string;
+      repository: { owner: string; name: string };
+      branch: string;
+      current_branch?: string;
+      model?: string;
+      effort_level?: string;
+      updated_at: string;
+      last_event_at?: string;
+    }
+    const defaultSessions: FixtureSession[] = [
       {
         id: "session_CloudActive1",
         title: "Fix mobile layout",
@@ -179,19 +194,19 @@ if (args[0] === "auth" && args[1] === "login") {
     ];
     for await (const chunk of process.stdin) {
       buf += chunk;
-      let idx;
+      let idx: number;
       while ((idx = buf.indexOf("\n")) !== -1) {
         const line = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 1);
         if (!line) continue;
-        const msg = JSON.parse(line);
+        const msg = JSON.parse(line) as { request_id: string; request?: Record<string, unknown> };
         const reqId = msg.request_id;
         const req = msg.request || {};
         if (req.subtype === "initialize") {
           respond(reqId, "success", { ok: true });
         } else if (req.subtype === "list_cloud_sessions") {
-          const all = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
-            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS)
+          const all: FixtureSession[] = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
+            ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS) as FixtureSession[])
             : defaultSessions;
           if (!req.cursor && all.length > 2) {
             respond(reqId, "success", { status: "ok", sessions: all.slice(0, 2), next_cursor: "page2" });
@@ -201,8 +216,8 @@ if (args[0] === "auth" && args[1] === "login") {
             respond(reqId, "success", { status: "ok", sessions: all, next_cursor: null });
           }
         } else if (req.subtype === "get_cloud_session") {
-          const all = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
-            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS)
+          const all: FixtureSession[] = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
+            ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS) as FixtureSession[])
             : defaultSessions;
           const found = all.find((s) => s.id === req.session_id) || all[0];
           respond(reqId, "success", {
@@ -213,8 +228,8 @@ if (args[0] === "auth" && args[1] === "login") {
             session: found,
           });
         } else if (req.subtype === "get_cloud_session_transcript") {
-          const entries = process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES
-            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES)
+          const entries: unknown[] = process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES
+            ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES) as unknown[])
             : [
                 { type: "user", uuid: "ru1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-rpc-1", message: { role: "user", content: "Fix mobile layout" } },
                 { type: "assistant", uuid: "ra1", timestamp: "2026-12-26T20:00:10.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Updated layout and pushed." }] } },
@@ -227,7 +242,7 @@ if (args[0] === "auth" && args[1] === "login") {
             respond(reqId, "success", { status: "ok", entries, next_cursor: null });
           }
         } else {
-          respond(reqId, "error", `Unknown subtype: ${req.subtype}`);
+          respond(reqId, "error", `Unknown subtype: ${String(req.subtype)}`);
         }
       }
     }

@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import { execFile as execFileCallback, spawn } from "node:child_process";
+import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
+import { listCloudSessions } from "./claude-cloud-client.js";
 import {
   claudeLink,
   defaultWorkspaceRoots,
@@ -17,10 +19,9 @@ import {
   parseRepoSlug,
   readGitOriginSlug,
   resolveRepoForSession,
-} from "./claude-transcript.mjs";
-import { listCloudSessions } from "./claude-cloud-client.mjs";
-import { syncGithubCloudSessions } from "./github-watch.mjs";
-import { installHooksInRepo } from "./hooks.mjs";
+} from "./claude-transcript.js";
+import { syncGithubCloudSessions } from "./github-watch.js";
+import { installHooksInRepo } from "./hooks.js";
 import {
   applyClaudeConfigOption,
   applyCodexConfigOption,
@@ -28,7 +29,8 @@ import {
   buildCodexSessionConfig,
   loaders,
   providers,
-} from "./providers.mjs";
+  type ProviderName,
+} from "./providers.js";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
@@ -36,8 +38,8 @@ import {
   loadOrCreateRelaySecret,
   readRelaySecret,
   relaySecretPath,
-} from "./relay.mjs";
-import { Sessions } from "./sessions.mjs";
+} from "./relay.js";
+import { Sessions, type SessionRecord } from "./sessions.js";
 import {
   configureT3CodeProvider,
   configureTailscaleFunnel,
@@ -46,14 +48,14 @@ import {
   installRelayService,
   runDoctor,
   uninstallRelayService,
-} from "./setup.mjs";
+} from "./setup.js";
 import {
   detectT3ClaudeCloudProvider,
   discoverCloudSessions,
   openSessionInT3,
   resolveSessionWorkspace,
   syncSessionsToT3,
-} from "./t3-sync.mjs";
+} from "./t3-sync.js";
 
 const execFile = promisify(execFileCallback);
 const version = "0.5.1";
@@ -71,7 +73,7 @@ const usage = `Usage:
   cloud-acp sync [--discover] [options]            Discover and create/refresh T3 Code threads for cloud sessions
   cloud-acp t3-provider                            Print the configured T3 Code Claude Cloud provider ID`;
 
-const stateRoot = () => process.env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
+const stateRoot = (): string => process.env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
 
 // T3 Code wraps ACP prompts with local orchestration/runtime instructions and tool-sender prefixes
 // that do not apply to cloud VMs and would otherwise hide attach/watch/sync commands.
@@ -80,7 +82,7 @@ const t3PromptEnvelope =
 const t3RuntimeSuffix = /\s*<runtime_info>In case you're asked: you are running in T3 Code[\s\S]*$/;
 const t3SenderPrefix = /^\[T3 Code: [^\n]+\]\r?\n\r?\n/;
 
-export function unwrapClientPrompt(text) {
+export function unwrapClientPrompt(text: string): string {
   let result = text;
   const envelope = t3PromptEnvelope.exec(result);
   if (envelope) {
@@ -112,9 +114,12 @@ const BOOLEAN_FLAGS = new Set([
   "include-bridge",
 ]);
 
-function parseFlags(argv) {
-  const positionals = [];
-  const flags = {};
+type FlagValue = string | number | boolean;
+type ParsedFlags = Record<string, FlagValue | undefined>;
+
+function parseFlags(argv: string[]): { positionals: string[]; flags: ParsedFlags } {
+  const positionals: string[] = [];
+  const flags: ParsedFlags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg.startsWith("--")) {
@@ -142,15 +147,28 @@ function parseFlags(argv) {
   return { positionals, flags };
 }
 
+function isProviderName(value: string): value is ProviderName {
+  return Object.hasOwn(providers, value);
+}
+
+function stringFlag(flags: ParsedFlags, name: string): string | undefined {
+  const value = flags[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 const [command, ...rest] = process.argv.slice(2);
 
 if (command === "--help" || command === "-h" || !command) {
   console.log(usage);
 } else if (command === "--version" || command === "-v") {
   console.log(version);
-} else if (Object.hasOwn(providers, command) && rest.length === 1 && rest[0] === "--login") {
+} else if (isProviderName(command) && rest.length === 1 && rest[0] === "--login") {
   await runProviderLogin(command);
-} else if (Object.hasOwn(providers, command) && rest.length === 0) {
+} else if (isProviderName(command) && rest.length === 0) {
   await serve(command);
 } else if (command === "relay") {
   await runRelay(rest);
@@ -181,10 +199,15 @@ if (command === "--help" || command === "-h" || !command) {
   process.exitCode = 2;
 }
 
-async function resolveAndUpsert(remoteId, flags, sessions) {
+async function resolveAndUpsert(
+  remoteId: string,
+  flags: ParsedFlags,
+  sessions: Sessions,
+): Promise<{ session: SessionRecord; created: boolean; statusChanged: boolean }> {
   const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
-  let repo = parseRepoSlug(flags.repo || "");
-  let cwd = flags.cwd ? resolve(flags.cwd) : null;
+  let repo = parseRepoSlug(stringFlag(flags, "repo") || "");
+  const cwdFlag = stringFlag(flags, "cwd");
+  let cwd = cwdFlag ? resolve(cwdFlag) : null;
 
   if (!cwd && repo) {
     cwd = await findLocalRepoBySlug(repo, { searchRoots: defaultWorkspaceRoots() });
@@ -208,17 +231,17 @@ async function resolveAndUpsert(remoteId, flags, sessions) {
     remoteId,
     cwd: cwd ?? undefined,
     repo: repo ?? undefined,
-    title: typeof flags.title === "string" ? flags.title : undefined,
-    status: typeof flags.status === "string" ? flags.status : undefined,
+    title: stringFlag(flags, "title"),
+    status: stringFlag(flags, "status"),
     url: claudeLink(remoteId),
   });
 }
 
-async function runRelay(argv) {
+async function runRelay(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const subcommand = positionals[0];
   const root = stateRoot();
-  const host = typeof flags.host === "string" ? flags.host : DEFAULT_RELAY_HOST;
+  const host = stringFlag(flags, "host") || DEFAULT_RELAY_HOST;
   const port = Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
 
   if (subcommand === "install") {
@@ -245,12 +268,16 @@ async function runRelay(argv) {
         signal: AbortSignal.timeout(3_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const status = await res.json();
+      const status = (await res.json()) as {
+        subscribers?: number;
+        pendingPermissions?: number;
+        sessions?: unknown[];
+      };
       if (flags.json) console.log(JSON.stringify(status, null, 2));
       else console.log(`Relay running at ${base} (${status.subscribers ?? 0} watching, ${status.pendingPermissions ?? 0} pending approvals, ${status.sessions?.length ?? 0} recent sessions)`);
     } catch (error) {
-      if (flags.json) console.log(JSON.stringify({ ok: false, error: error.message }));
-      else console.error(`Relay not reachable at ${base}: ${error.message}`);
+      if (flags.json) console.log(JSON.stringify({ ok: false, error: errorMessage(error) }));
+      else console.error(`Relay not reachable at ${base}: ${errorMessage(error)}`);
       process.exitCode = 1;
     }
     return;
@@ -269,14 +296,14 @@ async function runRelay(argv) {
   }
 
   const relay = createRelayServer({ secret });
-  await new Promise((resolveListen, rejectListen) => {
+  await new Promise<void>((resolveListen, rejectListen) => {
     relay.server.once("error", rejectListen);
-    relay.server.listen(port, host, resolveListen);
+    relay.server.listen(port, host, () => resolveListen());
   });
-  const addr = relay.server.address();
+  const addr = relay.server.address() as AddressInfo;
   console.error(`cloud-acp relay ${version} listening on http://${host}:${addr.port} (secret: ${relaySecretPath(root)})`);
 
-  const shutdown = () => {
+  const shutdown = (): void => {
     relay.closeAll();
     relay.server.close(() => process.exit(0));
   };
@@ -284,7 +311,7 @@ async function runRelay(argv) {
   process.once("SIGTERM", shutdown);
 }
 
-async function runInitHooks(argv) {
+async function runInitHooks(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const targetDir = resolve(positionals[0] || process.cwd());
   const root = stateRoot();
@@ -310,7 +337,7 @@ async function runInitHooks(argv) {
   console.log(`  CLOUD_ACP_HOOK_SECRET=${secret}`);
 }
 
-async function runRegister(argv) {
+async function runRegister(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const remoteId = extractClaudeSessionId(positionals[0] || "");
   if (!remoteId) {
@@ -330,10 +357,10 @@ async function runRegister(argv) {
   if (session.repo) console.log(`  repo:  ${session.repo}`);
   if (session.cwd) console.log(`  cwd:   ${session.cwd}`);
   if (session.title) console.log(`  title: ${session.title}`);
-  console.log(`  link:  ${claudeLink(session.remoteId)}`);
+  console.log(`  link:  ${claudeLink(session.remoteId!)}`);
 }
 
-async function runOpen(argv) {
+async function runOpen(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const remoteId = extractClaudeSessionId(positionals[0] || "");
   if (!remoteId) {
@@ -347,8 +374,8 @@ async function runOpen(argv) {
   const result = await openSessionInT3({
     sessions,
     session,
-    providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-    model: typeof flags.model === "string" ? flags.model : undefined,
+    providerId: stringFlag(flags, "provider"),
+    model: stringFlag(flags, "model"),
     t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
     claudeBin: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
     watch: !flags["no-watch"],
@@ -365,21 +392,22 @@ async function runOpen(argv) {
   if (result.action === "error" || result.action === "skipped") process.exitCode = 1;
 }
 
-async function runWatchGithub(argv) {
+async function runWatchGithub(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const sessions = new Sessions(join(stateRoot(), "claude"));
-  const runOnce = async () => {
+  const runOnce = async (): Promise<void> => {
+    const cwdFlag = stringFlag(flags, "cwd");
     const out = await syncGithubCloudSessions({
       sessions,
-      repo: positionals[0] || (typeof flags.repo === "string" ? flags.repo : undefined),
-      cwd: typeof flags.cwd === "string" ? resolve(flags.cwd) : undefined,
-      workflow: typeof flags.workflow === "string" ? flags.workflow : undefined,
+      repo: positionals[0] || stringFlag(flags, "repo"),
+      cwd: cwdFlag ? resolve(cwdFlag) : undefined,
+      workflow: stringFlag(flags, "workflow"),
       failuresOnly: Boolean(flags["failures-only"]),
       includeIssues: Boolean(flags.issues),
       limit: flags.limit ? Number(flags.limit) : 5,
       openInT3: !flags["register-only"],
-      providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-      model: typeof flags.model === "string" ? flags.model : undefined,
+      providerId: stringFlag(flags, "provider"),
+      model: stringFlag(flags, "model"),
       dryRun: Boolean(flags["dry-run"]),
       ghBin: process.env.CLOUD_ACP_GH_BIN || "gh",
       t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
@@ -409,7 +437,7 @@ async function runWatchGithub(argv) {
   }
 }
 
-async function runFetch(argv) {
+async function runFetch(argv: string[]): Promise<void> {
   const { positionals, flags } = parseFlags(argv);
   const remoteId = extractClaudeSessionId(positionals[0] || "");
   if (!remoteId) {
@@ -421,12 +449,13 @@ async function runFetch(argv) {
   const sessions = new Sessions(join(stateRoot(), "claude"));
   const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const existing = await sessions.findByRemoteId(remoteId);
-  let cwd = flags.cwd ? resolve(flags.cwd) : existing?.cwd ?? null;
+  const cwdFlag = stringFlag(flags, "cwd");
+  let cwd = cwdFlag ? resolve(cwdFlag) : existing?.cwd ?? null;
   let repo = existing?.repo ?? null;
 
   if (!cwd) {
     const resolved = await resolveSessionWorkspace(
-      { remoteId, repo },
+      { cwd: null, remoteId, repo },
       { claudeBin, searchRoots: defaultWorkspaceRoots() },
     );
     cwd = resolved.cwd;
@@ -447,7 +476,7 @@ async function runFetch(argv) {
       console.error(
         repo
           ? `Session ${remoteId} belongs to ${repo}, but no local checkout was found. Pass --cwd <path>.`
-          : `Could not fetch ${remoteId} without a local checkout (${error.message}). Pass --cwd <path>.`,
+          : `Could not fetch ${remoteId} without a local checkout (${errorMessage(error)}). Pass --cwd <path>.`,
       );
       process.exitCode = 1;
       return;
@@ -472,10 +501,11 @@ async function runFetch(argv) {
   }
 }
 
-async function runList(argv) {
+async function runList(argv: string[]): Promise<void> {
   const { flags } = parseFlags(argv);
   const sessions = new Sessions(join(stateRoot(), "claude"));
-  const cwdFilter = flags.cwd ? resolve(flags.cwd) : null;
+  const cwdFlag = stringFlag(flags, "cwd");
+  const cwdFilter = cwdFlag ? resolve(cwdFlag) : null;
 
   if (flags.cloud) {
     const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
@@ -523,11 +553,11 @@ async function runList(argv) {
   }
 }
 
-async function runSync(argv) {
+async function runSync(argv: string[]): Promise<void> {
   const { flags } = parseFlags(argv);
   const sessions = new Sessions(join(stateRoot(), "claude"));
   const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
-  const runOnce = async () => {
+  const runOnce = async (): Promise<void> => {
     let discovery = null;
     if (flags.discover) {
       discovery = await discoverCloudSessions({
@@ -537,17 +567,17 @@ async function runSync(argv) {
         searchRoots: defaultWorkspaceRoots(),
         includeArchived: Boolean(flags.all),
         includeBridge: Boolean(flags["include-bridge"]),
-        cwdFilter: typeof flags.cwd === "string" ? flags.cwd : undefined,
+        cwdFilter: stringFlag(flags, "cwd"),
         upsert: !flags["dry-run"],
       });
     }
     const results = await syncSessionsToT3({
       sessions,
-      providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-      model: typeof flags.model === "string" ? flags.model : undefined,
+      providerId: stringFlag(flags, "provider"),
+      model: stringFlag(flags, "model"),
       t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
       claudeBin,
-      cwdFilter: typeof flags.cwd === "string" ? flags.cwd : undefined,
+      cwdFilter: stringFlag(flags, "cwd"),
       force: Boolean(flags.force),
       dryRun: Boolean(flags["dry-run"]),
       searchRoots: defaultWorkspaceRoots(),
@@ -592,19 +622,21 @@ async function runSync(argv) {
   }
 }
 
-async function probeBinary(bin, args = ["--version"]) {
+async function probeBinary(bin: string, args: string[] = ["--version"]): Promise<{ ok: boolean; output: string }> {
   try {
     const { stdout } = await execFile(bin, args, { timeout: 5000 });
     return { ok: true, output: stdout.trim().split(/\r?\n/)[0] || "installed" };
   } catch (error) {
-    return { ok: false, output: error.code === "ENOENT" ? "not found" : error.message };
+    const err = error as NodeJS.ErrnoException;
+    return { ok: false, output: err.code === "ENOENT" ? "not found" : errorMessage(error) };
   }
 }
 
-async function runDoctorCommand(argv) {
+async function runDoctorCommand(argv: string[]): Promise<void> {
   const { flags } = parseFlags(argv);
+  const cwdFlag = stringFlag(flags, "cwd");
   const report = await runDoctor({
-    cwd: typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd(),
+    cwd: cwdFlag ? resolve(cwdFlag) : process.cwd(),
     stateRoot: stateRoot(),
     port: Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT),
   });
@@ -622,7 +654,7 @@ async function runDoctorCommand(argv) {
   if (!report.ok) process.exitCode = 1;
 }
 
-async function runSetup(argv = []) {
+async function runSetup(argv: string[] = []): Promise<void> {
   const { flags } = parseFlags(argv);
   const root = stateRoot();
   const port = Number(flags.port || process.env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
@@ -631,16 +663,21 @@ async function runSetup(argv = []) {
     const dryRun = Boolean(flags["dry-run"]);
     const secret = await loadOrCreateRelaySecret(root);
     const service = flags["no-service"]
-      ? { skipped: true }
+      ? { skipped: true as const }
       : await installRelayService({ stateRoot: root, port, dryRun });
     const funnel = flags["no-funnel"] || dryRun
       ? await detectTailscaleFunnel()
-      : await configureTailscaleFunnel({ relayPort: port }).catch((error) => ({ configured: false, error: error.message }));
+      : await configureTailscaleFunnel({ relayPort: port }).catch((error: unknown) => ({
+          configured: false,
+          active: false,
+          url: null as string | null,
+          error: errorMessage(error),
+        }));
     const t3 = flags["no-t3"]
-      ? { skipped: true }
+      ? { skipped: true as const }
       : await configureT3CodeProvider({ relayPort: port, includeCodex: Boolean(flags.codex), dryRun });
     const skills = flags["no-skills"]
-      ? { skipped: true }
+      ? { skipped: true as const }
       : await installBundledSkills({ force: Boolean(flags.force), dryRun });
     const sessions = new Sessions(join(root, "claude"));
     const pruned = dryRun ? 0 : await sessions.pruneEmpty();
@@ -663,10 +700,10 @@ async function runSetup(argv = []) {
 
     console.log(`cloud-acp ${version} automated setup${dryRun ? " (dry-run)" : ""}\n`);
     console.log(`  relay secret:   ${relaySecretPath(root)}`);
-    console.log(`  relay service:  ${service.skipped ? "skipped" : (service.servicePath || service.reason || "unavailable")}`);
+    console.log(`  relay service:  ${"skipped" in service ? "skipped" : (service.servicePath || service.reason || "unavailable")}`);
     console.log(`  HTTPS funnel:   ${summary.publicUrl || "not active (run `tailscale funnel --bg --https=10000 http://127.0.0.1:" + port + "` or `cloudflared tunnel --url http://127.0.0.1:" + port + "`)"}`);
-    console.log(`  T3 provider:    ${t3.skipped ? "skipped" : (t3.providerId ? `${t3.providerId} (${t3.settingsPath})` : t3.reason)}`);
-    console.log(`  agent skills:   ${skills.skipped ? "skipped" : `${skills.installed.length} installed, ${skills.skipped.length} kept`}`);
+    console.log(`  T3 provider:    ${"skipped" in t3 ? "skipped" : (t3.providerId ? `${t3.providerId} (${t3.settingsPath})` : t3.reason)}`);
+    console.log(`  agent skills:   ${!("installed" in skills) ? "skipped" : `${skills.installed.length} installed, ${skills.skipped.length} kept`}`);
     if (pruned > 0) console.log(`  pruned probes:  ${pruned}`);
 
     console.log("\nFinal step (once per Claude Cloud Environment at https://claude.ai/code -> Environment settings):");
@@ -715,15 +752,15 @@ async function runSetup(argv = []) {
   }, null, 2));
 }
 
-async function runProviderLogin(provider) {
+async function runProviderLogin(provider: ProviderName): Promise<void> {
   const bin = provider === "codex"
     ? process.env.CLOUD_ACP_CODEX_BIN || "codex"
     : process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const args = provider === "codex" ? ["login"] : ["auth", "login"];
 
-  await new Promise((resolveDone) => {
+  await new Promise<void>((resolveDone) => {
     const child = spawn(bin, args, { stdio: "inherit", env: process.env });
-    child.on("error", (error) => {
+    child.on("error", (error: NodeJS.ErrnoException) => {
       if (error?.code === "ENOENT") {
         console.error(
           provider === "codex"
@@ -731,7 +768,7 @@ async function runProviderLogin(provider) {
             : `Could not find \`${bin}\`. Install Claude Code first, then run \`claude auth login\`.`,
         );
       } else {
-        console.error(error?.message || String(error));
+        console.error(errorMessage(error));
       }
       process.exitCode = 1;
       resolveDone();
@@ -743,10 +780,12 @@ async function runProviderLogin(provider) {
   });
 }
 
-function buildAuthMethods(provider, clientCapabilities) {
-  const terminalAuth = Boolean(
-    clientCapabilities?.auth?.terminal || clientCapabilities?._meta?.["terminal-auth"],
-  );
+function buildAuthMethods(
+  provider: ProviderName,
+  clientCapabilities: acp.ClientCapabilities | undefined,
+): acp.AuthMethod[] {
+  const meta = clientCapabilities?._meta as Record<string, unknown> | undefined;
+  const terminalAuth = Boolean(clientCapabilities?.auth?.terminal || meta?.["terminal-auth"]);
   if (!terminalAuth) return [];
 
   if (provider === "codex") {
@@ -786,22 +825,22 @@ function buildAuthMethods(provider, clientCapabilities) {
   ];
 }
 
-async function serve(provider) {
+async function serve(provider: ProviderName): Promise<void> {
   const sessions = new Sessions(join(stateRoot(), provider));
-  const active = new Map();
+  const active = new Map<string, AbortController>();
 
-  function validateWorkspace({ cwd }) {
+  function validateWorkspace({ cwd }: { cwd: string }): string {
     if (!isAbsolute(cwd)) throw acp.RequestError.invalidParams(undefined, "Expected an absolute workspace path");
     return resolve(cwd);
   }
 
-  async function getSession(sessionId) {
+  async function getSession(sessionId: string): Promise<SessionRecord> {
     const session = await sessions.get(sessionId);
     if (!session) throw acp.RequestError.sessionNotFound(sessionId);
     return session;
   }
 
-  const agent = acp.agent({ name: "cloud-acp", version })
+  const agent = acp.agent({ name: "cloud-acp" })
     .onRequest("initialize", ({ params }) => ({
       protocolVersion: acp.PROTOCOL_VERSION,
       agentInfo: { name: "cloud-acp", title: provider === "codex" ? "Codex Cloud" : "Claude Cloud", version },
@@ -821,7 +860,7 @@ async function serve(provider) {
       };
     })
     .onRequest("session/list", async ({ params }) => {
-      const cwd = params.cwd ? validateWorkspace(params) : undefined;
+      const cwd = params.cwd ? validateWorkspace({ cwd: params.cwd }) : undefined;
       if (provider === "claude" && process.env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
         await discoverCloudSessions({
           sessions,
@@ -839,7 +878,7 @@ async function serve(provider) {
       const cwd = validateWorkspace(params);
       const session = await getSession(params.sessionId);
       if (cwd !== session.cwd) throw acp.RequestError.invalidParams(undefined, "Session belongs to a different workspace");
-      const emitUpdate = (update) => client.notify(acp.methods.client.session.update, {
+      const emitUpdate = (update: acp.SessionUpdate) => client.notify(acp.methods.client.session.update, {
         sessionId: params.sessionId,
         update,
       });
@@ -870,7 +909,7 @@ async function serve(provider) {
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
-        throw acp.RequestError.invalidParams(undefined, error.message);
+        throw acp.RequestError.invalidParams(undefined, errorMessage(error));
       }
     })
     .onRequest("session/prompt", async ({ params, client }) => {
@@ -881,7 +920,10 @@ async function serve(provider) {
       if (prompt.some((block) => block.type !== "text")) {
         throw acp.RequestError.invalidParams(undefined, "Cloud ACP accepts text prompts only");
       }
-      const rawText = prompt.map((block) => block.text).join("\n");
+      const rawText = prompt
+        .filter((block): block is Extract<acp.ContentBlock, { type: "text" }> => block.type === "text")
+        .map((block) => block.text)
+        .join("\n");
       const text = unwrapClientPrompt(rawText);
       if (!text.trim()) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
 
@@ -889,20 +931,25 @@ async function serve(provider) {
       active.set(sessionId, controller);
       try {
         const session = await getSession(sessionId);
-        const emitUpdate = (update) => client.notify(acp.methods.client.session.update, {
+        const sessionCwd = session.cwd;
+        if (!sessionCwd) {
+          throw acp.RequestError.invalidParams(undefined, "Session has no workspace path");
+        }
+        const emitUpdate = (update: acp.SessionUpdate) => client.notify(acp.methods.client.session.update, {
           sessionId,
           update,
         });
-        const emit = (chunk) => emitUpdate({
+        const emit = (chunk: string) => emitUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: chunk },
         });
-        const requestPermission = (request) => client.request(acp.methods.client.session.requestPermission, {
-          sessionId,
-          ...request,
-        });
+        const requestPermission = (request: Omit<acp.RequestPermissionRequest, "sessionId">) =>
+          client.request(acp.methods.client.session.requestPermission, {
+            sessionId,
+            ...request,
+          });
         await providers[provider]({
-          cwd: session.cwd,
+          cwd: sessionCwd,
           remoteId: session.remoteId,
           session,
           mediaDir: sessions.mediaDirectory,
@@ -921,7 +968,7 @@ async function serve(provider) {
             if (session.remoteId) throw new Error("Provider returned a different ID for the resumed session");
             session.remoteId = remoteId;
             if (!session.title) {
-              session.title = `${basename(session.cwd)} / ${remoteId.slice(-8)}`;
+              session.title = `${basename(sessionCwd)} / ${remoteId.slice(-8)}`;
             }
             session.updatedAt = new Date().toISOString();
             await sessions.save(session);
@@ -929,11 +976,11 @@ async function serve(provider) {
         }, process.env);
         session.updatedAt = new Date().toISOString();
         await sessions.save(session);
-        return { stopReason: "end_turn" };
+        return { stopReason: "end_turn" as const };
       } catch (error) {
-        if (controller.signal.aborted) return { stopReason: "cancelled" };
+        if (controller.signal.aborted) return { stopReason: "cancelled" as const };
         if (error instanceof acp.RequestError) throw error;
-        throw acp.RequestError.internalError(undefined, error.message);
+        throw acp.RequestError.internalError(undefined, errorMessage(error));
       } finally {
         active.delete(sessionId);
       }
@@ -942,9 +989,12 @@ async function serve(provider) {
       active.get(params.sessionId)?.abort();
     });
 
-  const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+  const stream = acp.ndJsonStream(
+    Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
+    Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
+  );
   const connection = agent.connect(stream);
-  const disconnect = () => {
+  const disconnect = (): void => {
     for (const controller of active.values()) controller.abort();
   };
   connection.signal.addEventListener("abort", disconnect, { once: true });

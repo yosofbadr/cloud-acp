@@ -6,7 +6,7 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yosofbadr/cloud-acp.git"
+    "url": "git+https://github.com/yosofbadr/cloud-acp.git"
   },
   "homepage": "https://github.com/yosofbadr/cloud-acp#readme",
   "bugs": {
@@ -16,10 +16,10 @@
     "node": ">=22"
   },
   "bin": {
-    "cloud-acp": "./src/cli.mjs"
+    "cloud-acp": "dist/cli.js"
   },
   "files": [
-    "src/",
+    "dist/",
     "skills/",
     "docs/",
     "README.md",
@@ -36,10 +36,16 @@
     "zed"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs && node --check src/claude-cloud-client.mjs && node --check src/claude-transcript.mjs && node --check src/t3-sync.mjs && node --check src/github-watch.mjs && node --check src/relay.mjs && node --check src/hooks.mjs && node --check src/setup.mjs"
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc && node -e \"import('node:fs').then(f=>f.chmodSync('dist/cli.js',0o755))\"",
+    "check": "npm run build && tsc --noEmit -p tsconfig.test.json",
+    "test": "npm run build && node -e \"import('node:fs').then(f=>f.rmSync('.test-dist',{recursive:true,force:true}))\" && tsc -p tsconfig.test.json && node -e \"import('node:fs').then(f=>f.chmodSync('.test-dist/provider-fixture.js',0o755))\" && node --test .test-dist/*.test.js",
+    "prepublishOnly": "npm run check && npm test"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify, stripVTControlCharacters } from "node:util";
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  SessionConfigOption,
+} from "@agentclientprotocol/sdk";
 import {
   claudeLink,
   claudeSessionIdPattern,
@@ -14,46 +19,105 @@ import {
   readGitOriginSlug,
   summarizeToolTitle,
   toolKindForName,
-} from "./claude-transcript.mjs";
+  type ClaudeTranscript,
+  type EmitSessionUpdate,
+  type TranscriptEvent,
+} from "./claude-transcript.js";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
   connectRelayClient,
   defaultRelayStateRoot,
   readRelaySecret,
-} from "./relay.mjs";
+  type RelayClient,
+  type RelayEvent,
+  type RelayPermissionRequest,
+} from "./relay.js";
+import type { SessionRecord, Sessions } from "./sessions.js";
 
 const execFile = promisify(execFileCallback);
 
-async function run(command, args, turn, onLine, { input, timeout, interrupt = "SIGINT" } = {}) {
+export type ProviderName = "codex" | "claude";
+
+export interface NamedOption {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export type PermissionRequester = (
+  request: Omit<RequestPermissionRequest, "sessionId">,
+) => Promise<RequestPermissionResponse>;
+
+export interface ProviderTurn {
+  cwd: string;
+  remoteId?: string;
+  session: SessionRecord;
+  mediaDir: string;
+  signal: AbortSignal;
+  prompt: string;
+  emit: (chunk: string) => Promise<void> | void;
+  emitUpdate: EmitSessionUpdate;
+  requestPermission?: PermissionRequester;
+  saveTranscript?: (remoteId: string, transcript: ClaudeTranscript) => Promise<void>;
+  updateSession?: (patch: Partial<SessionRecord>) => Promise<void>;
+  remember: (remoteId: string) => Promise<void>;
+}
+
+export interface SessionLoaderContext {
+  session: SessionRecord;
+  sessions: Sessions;
+  emitUpdate: EmitSessionUpdate;
+  env: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+interface RunResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+  timedOut: boolean;
+}
+
+async function run(
+  command: string,
+  args: string[],
+  turn: ProviderTurn,
+  onLine: (line: string) => Promise<void> | void,
+  { input, timeout, interrupt = "SIGINT" }: { input?: string; timeout?: number; interrupt?: NodeJS.Signals } = {},
+): Promise<RunResult> {
   turn.signal.throwIfAborted();
   const child = spawn(command, args, {
     cwd: turn.cwd,
     stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
+  const stdout = child.stdout!;
+  const stderrStream = child.stderr!;
 
   let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+  stderrStream.setEncoding("utf8").on("data", (chunk: string) => {
     stderr = (stderr + chunk).slice(-4000);
   });
   child.stdin?.on("error", () => {});
   child.stdin?.end(input);
 
-  let killTimer;
+  let killTimer: NodeJS.Timeout | undefined;
   let timedOut = false;
-  const stop = () => {
+  const stop = (): void => {
     if (killTimer) return;
     child.kill(interrupt);
     killTimer = setTimeout(() => child.kill("SIGKILL"), 5000).unref();
   };
-  const timeoutTimer = timeout && setTimeout(() => {
-    timedOut = true;
-    stop();
-  }, timeout).unref();
+  const timeoutTimer = timeout
+    ? setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, timeout).unref()
+    : undefined;
   turn.signal.addEventListener("abort", stop, { once: true });
 
-  const exit = new Promise((resolve, reject) => {
-    child.once("error", (error) => {
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") {
         reject(new Error(`Could not find '${command}' on PATH. Install it or set CLOUD_ACP_CLAUDE_BIN / CLOUD_ACP_CODEX_BIN.`));
         return;
@@ -62,8 +126,8 @@ async function run(command, args, turn, onLine, { input, timeout, interrupt = "S
     });
     child.once("close", (code, signal) => resolve({ code, signal }));
   });
-  const read = async () => {
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const read = async (): Promise<void> => {
+    const lines = createInterface({ input: stdout, crlfDelay: Infinity });
     for await (const line of lines) await onLine(line);
   };
   try {
@@ -81,15 +145,18 @@ async function run(command, args, turn, onLine, { input, timeout, interrupt = "S
   }
 }
 
-function parseJson(line) {
+function parseJson(line: string): Record<string, unknown> | null {
   try {
-    return JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
 }
 
-function requireSuccess(result, complete, detail, label) {
+function requireSuccess(result: RunResult, complete: boolean, detail: string | undefined, label: string): void {
   if (result.timedOut) {
     throw new Error(`${label} timed out. Check the cloud session list before retrying.`);
   }
@@ -98,7 +165,7 @@ function requireSuccess(result, complete, detail, label) {
   throw new Error(`${label}: ${message}`);
 }
 
-function sleep(ms, signal) {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("Aborted"));
@@ -106,7 +173,7 @@ function sleep(ms, signal) {
     }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal.reason ?? new Error("Aborted"));
+      reject(signal?.reason ?? new Error("Aborted"));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
@@ -125,18 +192,22 @@ const CODEX_EFFORT_LEVELS = [
 ];
 const VALID_CODEX_EFFORTS = new Set(CODEX_EFFORT_LEVELS.map((level) => level.value));
 
-function parseNamedEnvOptions(rawList, singleDefault, description) {
+function parseNamedEnvOptions(
+  rawList: string | undefined,
+  singleDefault: string | undefined,
+  description: string,
+): NamedOption[] {
   const entries = (rawList || "")
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean)
-    .map((entry) => {
+    .map((entry): NamedOption | null => {
       const [id, ...nameParts] = entry.split("=");
       const cleanId = id.trim();
       const name = nameParts.join("=").trim() || cleanId;
       return cleanId ? { id: cleanId, name, description } : null;
     })
-    .filter(Boolean);
+    .filter((item): item is NamedOption => item !== null);
   const seen = new Set(entries.map((item) => item.id));
   const configured = singleDefault?.trim();
   if (configured && configured !== "default" && !seen.has(configured)) {
@@ -145,7 +216,7 @@ function parseNamedEnvOptions(rawList, singleDefault, description) {
   return entries;
 }
 
-export function codexModelOptions(env = process.env) {
+export function codexModelOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
   const custom = parseNamedEnvOptions(
     env.CLOUD_ACP_CODEX_MODELS,
     env.CLOUD_ACP_CODEX_MODEL,
@@ -157,7 +228,7 @@ export function codexModelOptions(env = process.env) {
   ];
 }
 
-export function codexEnvironmentOptions(env = process.env) {
+export function codexEnvironmentOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
   return parseNamedEnvOptions(
     env.CLOUD_ACP_CODEX_ENVS,
     env.CLOUD_ACP_CODEX_ENV,
@@ -165,18 +236,21 @@ export function codexEnvironmentOptions(env = process.env) {
   );
 }
 
-export function buildCodexSessionConfig(session, env = process.env) {
+export function buildCodexSessionConfig(
+  session: Partial<SessionRecord> | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { configOptions: SessionConfigOption[] } {
   const models = codexModelOptions(env);
   const defaultModel = env.CLOUD_ACP_CODEX_MODEL?.trim() || "default";
   const currentModel = session?.selectedModel || defaultModel;
   const defaultEffort = VALID_CODEX_EFFORTS.has(env.CLOUD_ACP_CODEX_EFFORT || "")
-    ? env.CLOUD_ACP_CODEX_EFFORT
+    ? env.CLOUD_ACP_CODEX_EFFORT!
     : "default";
   const currentEffort = VALID_CODEX_EFFORTS.has(session?.selectedEffort || "")
-    ? session.selectedEffort
+    ? session!.selectedEffort!
     : defaultEffort;
 
-  const configOptions = [
+  const configOptions: SessionConfigOption[] = [
     {
       id: "model",
       name: "Model",
@@ -217,7 +291,12 @@ export function buildCodexSessionConfig(session, env = process.env) {
   return { configOptions };
 }
 
-export function applyCodexConfigOption(session, configId, value, env = process.env) {
+export function applyCodexConfigOption(
+  session: Partial<SessionRecord>,
+  configId: string,
+  value: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): { configOptions: SessionConfigOption[] } {
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty model value");
     const clean = value.trim();
@@ -227,7 +306,7 @@ export function applyCodexConfigOption(session, configId, value, env = process.e
   }
   if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
     if (typeof value !== "string" || !VALID_CODEX_EFFORTS.has(value.trim())) {
-      throw new Error(`Unsupported Codex Cloud effort level: ${value}`);
+      throw new Error(`Unsupported Codex Cloud effort level: ${String(value)}`);
     }
     const clean = value.trim();
     if (clean === "default") delete session.selectedEffort;
@@ -246,7 +325,7 @@ export function applyCodexConfigOption(session, configId, value, env = process.e
 
 const codexAttachCommandPattern = /^\/?(?:attach|watch|resume)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{8,128})$/i;
 
-async function codex(turn, env) {
+async function codex(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
   const binary = env.CLOUD_ACP_CODEX_BIN || "codex";
   const trimmed = turn.prompt.trim();
 
@@ -277,7 +356,7 @@ async function codex(turn, env) {
   }
 
   let complete = false;
-  let detail;
+  let detail: string | undefined;
   let sawThread = false;
   const result = await run(binary, args, turn, async (line) => {
     const event = parseJson(line);
@@ -289,20 +368,24 @@ async function codex(turn, env) {
         await turn.remember(event.thread_id);
         sawThread = true;
         break;
-      case "item.completed":
-        if (event.item?.type === "agent_message" && typeof event.item.text === "string") {
-          await turn.emit(event.item.text);
+      case "item.completed": {
+        const item = event.item && typeof event.item === "object" ? (event.item as Record<string, unknown>) : null;
+        if (item?.type === "agent_message" && typeof item.text === "string") {
+          await turn.emit(item.text);
         }
         break;
+      }
       case "turn.completed":
         complete = true;
         break;
       case "error":
-        detail = event.message;
+        if (typeof event.message === "string") detail = event.message;
         break;
-      case "turn.failed":
-        detail = event.error?.message || detail;
+      case "turn.failed": {
+        const err = event.error && typeof event.error === "object" ? (event.error as Record<string, unknown>) : null;
+        if (typeof err?.message === "string") detail = err.message;
         break;
+      }
     }
   }, { input: turn.prompt });
   if (result.code === 0 && (!complete || !sawThread)) {
@@ -311,7 +394,7 @@ async function codex(turn, env) {
   requireSuccess(result, complete && sawThread, detail, "Codex Cloud");
 }
 
-const DEFAULT_CLAUDE_MODELS = [
+const DEFAULT_CLAUDE_MODELS: NamedOption[] = [
   { id: "opus", name: "Claude Opus (Cloud)", description: "Most capable Anthropic model for complex cloud coding tasks" },
   { id: "sonnet", name: "Claude Sonnet (Cloud)", description: "Fast, capable Anthropic model for everyday cloud coding tasks" },
   { id: "haiku", name: "Claude Haiku (Cloud)", description: "Lightweight Anthropic model for quick cloud checks" },
@@ -327,18 +410,18 @@ const CLAUDE_EFFORT_LEVELS = [
 
 const VALID_EFFORTS = new Set(CLAUDE_EFFORT_LEVELS.map((level) => level.value));
 
-export function claudeModelOptions(env = process.env) {
+export function claudeModelOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
   const custom = (env.CLOUD_ACP_CLAUDE_MODELS || "")
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean)
-    .map((entry) => {
+    .map((entry): NamedOption | null => {
       const [id, ...nameParts] = entry.split("=");
       const cleanId = id.trim();
       const name = nameParts.join("=").trim() || cleanId;
       return cleanId ? { id: cleanId, name, description: "Custom Anthropic model for Claude Cloud" } : null;
     })
-    .filter(Boolean);
+    .filter((item): item is NamedOption => item !== null);
   const models = custom.length > 0 ? custom : DEFAULT_CLAUDE_MODELS;
   const seen = new Set(models.map((m) => m.id));
   const configured = env.CLOUD_ACP_CLAUDE_MODEL?.trim();
@@ -348,7 +431,7 @@ export function claudeModelOptions(env = process.env) {
   return models;
 }
 
-export function claudeEnvironmentOptions(env = process.env) {
+export function claudeEnvironmentOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
   return parseNamedEnvOptions(
     env.CLOUD_ACP_CLAUDE_ENVS,
     env.CLOUD_ACP_CLAUDE_ENV,
@@ -356,7 +439,10 @@ export function claudeEnvironmentOptions(env = process.env) {
   );
 }
 
-export function buildClaudeSessionConfig(session, env = process.env) {
+export function buildClaudeSessionConfig(
+  session: Partial<SessionRecord> | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { configOptions: SessionConfigOption[] } {
   const models = claudeModelOptions(env);
   const defaultModel = (env.CLOUD_ACP_CLAUDE_MODEL && env.CLOUD_ACP_CLAUDE_MODEL !== "default")
     ? env.CLOUD_ACP_CLAUDE_MODEL.trim()
@@ -365,13 +451,13 @@ export function buildClaudeSessionConfig(session, env = process.env) {
     ? session.selectedModel
     : defaultModel;
   const defaultEffort = VALID_EFFORTS.has(env.CLOUD_ACP_CLAUDE_EFFORT || "")
-    ? env.CLOUD_ACP_CLAUDE_EFFORT
+    ? env.CLOUD_ACP_CLAUDE_EFFORT!
     : "high";
   const currentEffort = VALID_EFFORTS.has(session?.selectedEffort || "")
-    ? session.selectedEffort
+    ? session!.selectedEffort!
     : defaultEffort;
 
-  const configOptions = [
+  const configOptions: SessionConfigOption[] = [
     {
       id: "model",
       name: "Model",
@@ -416,7 +502,12 @@ export function buildClaudeSessionConfig(session, env = process.env) {
   return { configOptions };
 }
 
-export function applyClaudeConfigOption(session, configId, value, env = process.env) {
+export function applyClaudeConfigOption(
+  session: Partial<SessionRecord>,
+  configId: string,
+  value: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): { configOptions: SessionConfigOption[] } {
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) {
       throw new Error("Expected a non-empty model value");
@@ -435,7 +526,7 @@ export function applyClaudeConfigOption(session, configId, value, env = process.
   }
   if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
     if (typeof value !== "string" || !VALID_EFFORTS.has(value.trim())) {
-      throw new Error(`Unsupported Claude Cloud effort level: ${value}`);
+      throw new Error(`Unsupported Claude Cloud effort level: ${String(value)}`);
     }
     session.selectedEffort = value.trim();
     return buildClaudeSessionConfig(session, env);
@@ -457,7 +548,7 @@ const attachCommandPattern = /^(?:\/?(attach|watch)(?:\s+--watch)?\s+)?(?:https:
 const syncCommandPattern = /^\/?(?:sync|refresh)$/i;
 const watchCommandPattern = /^\/?watch(?:\s+(\d+(?:\.\d+)?))?$/i;
 
-function formatCloudHeader(remoteId, transcript, verb) {
+function formatCloudHeader(remoteId: string, transcript: ClaudeTranscript, verb: string): string {
   const parts = [`${verb} ${claudeLink(remoteId)}`];
   if (transcript?.branch) parts.push(`Branch: \`${transcript.branch}\``);
   if (transcript?.model) parts.push(`Model: \`${transcript.model}\``);
@@ -466,7 +557,11 @@ function formatCloudHeader(remoteId, transcript, verb) {
 
 const MAX_TRACKED_EVENT_KEYS = 5_000;
 
-function computeEventDelta(events, session, resetCursor) {
+function computeEventDelta(
+  events: TranscriptEvent[],
+  session: SessionRecord,
+  resetCursor: boolean,
+): { delta: TranscriptEvent[]; nextKeys: string[] } {
   if (resetCursor) {
     return {
       delta: events,
@@ -493,9 +588,9 @@ function computeEventDelta(events, session, resetCursor) {
   };
 }
 
-function sleepInterruptible(ms, signal) {
-  let wakeFn = null;
-  const promise = new Promise((resolve, reject) => {
+function sleepInterruptible(ms: number, signal?: AbortSignal): { promise: Promise<void>; wake: () => void } {
+  let wakeFn: (() => void) | null = null;
+  const promise = new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("Aborted"));
       return;
@@ -512,7 +607,7 @@ function sleepInterruptible(ms, signal) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      reject(signal.reason ?? new Error("Aborted"));
+      reject(signal?.reason ?? new Error("Aborted"));
     };
     wakeFn = finish;
     const timer = setTimeout(finish, ms);
@@ -521,16 +616,17 @@ function sleepInterruptible(ms, signal) {
   return { promise, wake: () => wakeFn?.() };
 }
 
-function summarizeHookToolResponse(response, errorText) {
+function summarizeHookToolResponse(response: unknown, errorText: string | null): string {
   if (typeof errorText === "string" && errorText.trim()) return errorText.trim().slice(0, 8000);
   if (typeof response === "string") return response.trim().slice(0, 8000);
   if (response && typeof response === "object") {
-    if (typeof response.stdout === "string" || typeof response.stderr === "string") {
-      const combined = [response.stdout, response.stderr].filter(Boolean).join("\n").trim();
+    const obj = response as Record<string, unknown>;
+    if (typeof obj.stdout === "string" || typeof obj.stderr === "string") {
+      const combined = [obj.stdout, obj.stderr].filter((v): v is string => typeof v === "string" && Boolean(v)).join("\n").trim();
       if (combined) return combined.slice(0, 8000);
     }
-    if (typeof response.text === "string" && response.text.trim()) {
-      return response.text.trim().slice(0, 8000);
+    if (typeof obj.text === "string" && obj.text.trim()) {
+      return obj.text.trim().slice(0, 8000);
     }
     try {
       return JSON.stringify(response).slice(0, 4000);
@@ -541,7 +637,14 @@ function summarizeHookToolResponse(response, errorText) {
   return "";
 }
 
-async function openRelaySubscription(turn, env, handlers) {
+async function openRelaySubscription(
+  turn: ProviderTurn,
+  env: NodeJS.ProcessEnv,
+  handlers: {
+    onEvent: (event: RelayEvent) => Promise<void>;
+    onPermissionRequest: (req: RelayPermissionRequest) => Promise<void>;
+  },
+): Promise<RelayClient | null> {
   if (env.CLOUD_ACP_DISABLE_RELAY === "1") return null;
   const stateRoot = defaultRelayStateRoot(env);
   const secret = await readRelaySecret(stateRoot, env);
@@ -564,17 +667,29 @@ async function openRelaySubscription(turn, env, handlers) {
   });
 }
 
-async function fetchAndEmitDelta(turn, env, {
-  resetCursor = false,
-  headerVerb = null,
-  emitEmptyNote = false,
-  suppressUserPrompt,
-  skipToolCallIds,
-  skipToolResultIds,
-} = {}) {
+async function fetchAndEmitDelta(
+  turn: ProviderTurn,
+  env: NodeJS.ProcessEnv,
+  {
+    resetCursor = false,
+    headerVerb = null,
+    emitEmptyNote = false,
+    suppressUserPrompt,
+    skipToolCallIds,
+    skipToolResultIds,
+  }: {
+    resetCursor?: boolean;
+    headerVerb?: string | null;
+    emitEmptyNote?: boolean;
+    suppressUserPrompt?: string;
+    skipToolCallIds?: Set<string>;
+    skipToolResultIds?: Set<string>;
+  } = {},
+): Promise<{ transcript: ClaudeTranscript; delta: TranscriptEvent[] }> {
+  const remoteId = turn.remoteId!;
   const binary = env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const transcript = await fetchClaudeTranscript({
-    remoteId: turn.remoteId,
+    remoteId,
     cwd: turn.cwd,
     claudeBin: binary,
     claudeConfigDir: env.CLAUDE_CONFIG_DIR,
@@ -582,12 +697,12 @@ async function fetchAndEmitDelta(turn, env, {
     env,
     signal: turn.signal,
   });
-  await turn.saveTranscript?.(turn.remoteId, transcript);
+  await turn.saveTranscript?.(remoteId, transcript);
 
   const { delta, nextKeys } = computeEventDelta(transcript.events, turn.session, resetCursor);
 
   if (headerVerb) {
-    await turn.emit(formatCloudHeader(turn.remoteId, transcript, headerVerb));
+    await turn.emit(formatCloudHeader(remoteId, transcript, headerVerb));
   }
   if (delta.length > 0) {
     await emitTranscriptEvents(delta, turn.emitUpdate, {
@@ -599,7 +714,7 @@ async function fetchAndEmitDelta(turn, env, {
       skipToolResultIds,
     });
   } else if (emitEmptyNote) {
-    await turn.emit(`No new events in Claude Cloud yet. ${claudeLink(turn.remoteId)}`);
+    await turn.emit(`No new events in Claude Cloud yet. ${claudeLink(remoteId)}`);
   }
 
   await turn.updateSession?.({
@@ -614,13 +729,24 @@ async function fetchAndEmitDelta(turn, env, {
   return { transcript, delta };
 }
 
-async function watchClaudeUntilDone(turn, env, {
-  requireNewEvent = false,
-  maxMinutes = Number(env.CLOUD_ACP_WATCH_MINUTES || 30),
-  headerVerb = null,
-  resetCursor = false,
-  suppressUserPrompt,
-} = {}) {
+async function watchClaudeUntilDone(
+  turn: ProviderTurn,
+  env: NodeJS.ProcessEnv,
+  {
+    requireNewEvent = false,
+    maxMinutes = Number(env.CLOUD_ACP_WATCH_MINUTES || 30),
+    headerVerb = null,
+    resetCursor = false,
+    suppressUserPrompt,
+  }: {
+    requireNewEvent?: boolean;
+    maxMinutes?: number;
+    headerVerb?: string | null;
+    resetCursor?: boolean;
+    suppressUserPrompt?: string;
+  } = {},
+): Promise<{ settled: boolean; transcript?: ClaudeTranscript }> {
+  const remoteId = turn.remoteId!;
   const basePollMs = Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50);
   const hookPollMs = Math.max(Number(env.CLOUD_ACP_HOOK_POLL_MS || 60_000), basePollMs);
   const deadline = Date.now() + Math.min(Math.max(maxMinutes, 0.05), 60) * 60_000;
@@ -631,11 +757,11 @@ async function watchClaudeUntilDone(turn, env, {
   let sawNewEvent = !requireNewEvent;
   let firstPoll = true;
 
-  const hookEmittedCalls = new Set();
-  const hookCompletedCalls = new Set();
+  const hookEmittedCalls = new Set<string>();
+  const hookCompletedCalls = new Set<string>();
   let lastHookEventAt = 0;
-  let stopHookEvent = null;
-  let activeSleep = null;
+  const stopHookState: { event: RelayEvent | null } = { event: null };
+  let activeSleep: { promise: Promise<void>; wake: () => void } | null = null;
   let activePermissionCount = 0;
   let notifiedRequiresAction = false;
 
@@ -686,7 +812,7 @@ async function watchClaudeUntilDone(turn, env, {
         const prefix = event.title ? `${event.title}: ` : "";
         await turn.emit(`*Cloud notice:* ${prefix}${event.message}\n\n`);
       } else if (event.hookEvent === "Stop") {
-        stopHookEvent = event;
+        stopHookState.event = event;
         activeSleep?.wake();
       }
     },
@@ -757,7 +883,7 @@ async function watchClaudeUntilDone(turn, env, {
   try {
     while (true) {
       turn.signal.throwIfAborted();
-      const stoppedBeforePoll = Boolean(stopHookEvent);
+      const stoppedBeforePoll = Boolean(stopHookState.event);
       try {
         const { transcript, delta } = await fetchAndEmitDelta(turn, env, {
           resetCursor: firstPoll && resetCursor,
@@ -785,7 +911,7 @@ async function watchClaudeUntilDone(turn, env, {
           if (!notifiedRequiresAction) {
             notifiedRequiresAction = true;
             await turn.emit(
-              `\n*Claude Cloud is waiting for approval or input — open ${claudeLink(turn.remoteId)} to respond.*\n\n`,
+              `\n*Claude Cloud is waiting for approval or input — open ${claudeLink(remoteId)} to respond.*\n\n`,
             );
           }
         } else if (!transcript.requiresAction) {
@@ -797,8 +923,8 @@ async function watchClaudeUntilDone(turn, env, {
 
         if (stoppedBeforePoll && activePermissionCount === 0) {
           const emittedAssistant = delta.some((e) => e.kind === "assistant");
-          if (!emittedAssistant && !transcript.turnComplete && stopHookEvent?.lastAssistantMessage) {
-            await turn.emit(stopHookEvent.lastAssistantMessage + "\n");
+          if (!emittedAssistant && !transcript.turnComplete && stopHookState.event?.lastAssistantMessage) {
+            await turn.emit(stopHookState.event.lastAssistantMessage + "\n");
           }
           return { settled: true, transcript };
         }
@@ -813,8 +939,8 @@ async function watchClaudeUntilDone(turn, env, {
         }
       } catch (error) {
         if (turn.signal.aborted) throw error;
-        if (stoppedBeforePoll && stopHookEvent?.lastAssistantMessage) {
-          await turn.emit(stopHookEvent.lastAssistantMessage + "\n");
+        if (stoppedBeforePoll && stopHookState.event?.lastAssistantMessage) {
+          await turn.emit(stopHookState.event.lastAssistantMessage + "\n");
           return { settled: true };
         }
         consecutiveErrors += 1;
@@ -823,7 +949,7 @@ async function watchClaudeUntilDone(turn, env, {
       }
 
       if (Date.now() >= deadline) {
-        await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(turn.remoteId)}`);
+        await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(remoteId)}`);
         return { settled: false };
       }
 
@@ -838,11 +964,11 @@ async function watchClaudeUntilDone(turn, env, {
   }
 }
 
-function shellQuote(value) {
+function shellQuote(value: string): string {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-export function sessionNameFromPrompt(prompt) {
+export function sessionNameFromPrompt(prompt: string): string | null {
   const firstLine = String(prompt || "")
     .split(/\r?\n/)
     .map((line) => line.replace(/^[#>*`\s-]+/, "").replace(/\s+/g, " ").trim())
@@ -851,7 +977,7 @@ export function sessionNameFromPrompt(prompt) {
   return firstLine.length > 60 ? firstLine.slice(0, 57).trimEnd() + "..." : firstLine;
 }
 
-function extractPullRequestUrl(transcript) {
+function extractPullRequestUrl(transcript: ClaudeTranscript | undefined): string | null {
   if (!Array.isArray(transcript?.events)) return null;
   const pattern = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/;
   for (let i = transcript.events.length - 1; i >= 0; i -= 1) {
@@ -864,7 +990,7 @@ function extractPullRequestUrl(transcript) {
   return null;
 }
 
-export async function checkLocalGitCloudNotice(cwd) {
+export async function checkLocalGitCloudNotice(cwd: string): Promise<string | null> {
   if (!(await isGitRepoWithOrigin(cwd).catch(() => false))) return null;
   const [statusOut, aheadOut] = await Promise.all([
     execFile("git", ["-C", cwd, "status", "--porcelain", "--untracked-files=no"], { timeout: 3_000 })
@@ -876,15 +1002,19 @@ export async function checkLocalGitCloudNotice(cwd) {
   ]);
   const dirtyCount = statusOut ? statusOut.split(/\r?\n/).filter(Boolean).length : 0;
   if (dirtyCount === 0 && aheadOut === 0) return null;
-  const parts = [];
+  const parts: string[] = [];
   if (dirtyCount > 0) parts.push(`${dirtyCount} uncommitted tracked file${dirtyCount === 1 ? "" : "s"}`);
   if (aheadOut > 0) parts.push(`${aheadOut} unpushed commit${aheadOut === 1 ? "" : "s"}`);
   return `*Note: Claude Cloud clones the pushed remote branch; ${parts.join(" and ")} in this checkout will not be in the VM.*`;
 }
 
-function launchCloudPtyCommand(binary, prompt, { model, effort, environment, name } = {}) {
+function launchCloudPtyCommand(
+  binary: string,
+  prompt: string,
+  { model, effort, environment, name }: { model?: string; effort?: string; environment?: string; name?: string | null } = {},
+): { command: string; args: string[] } {
   const taskArg = "Task:\n" + prompt;
-  const extra = [];
+  const extra: string[] = [];
   if (model && model !== "default") extra.push("--model", model);
   if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort);
   if (environment && environment !== "default") extra.push("--environment", environment);
@@ -900,7 +1030,7 @@ function launchCloudPtyCommand(binary, prompt, { model, effort, environment, nam
   throw new Error("Starting Claude Cloud sessions requires macOS or Linux in this version");
 }
 
-function branchSlugFromPrompt(prompt) {
+function branchSlugFromPrompt(prompt: string): string {
   const firstLine = String(prompt || "")
     .split(/\r?\n/)
     .map((line) => line.replace(/^[#>*`\s-]+/, "").trim())
@@ -915,9 +1045,21 @@ function branchSlugFromPrompt(prompt) {
   return slug ? `claude/acp-${slug}-${suffix}` : `claude/acp-${randomBytes(4).toString("hex")}`;
 }
 
+interface IsolatedWorktree {
+  repo: string;
+  branch: string;
+  baseRef: string;
+  worktreeDir: string;
+  cleanup: (options?: { deleteRemote?: boolean }) => Promise<void>;
+}
+
 // Creating an isolated pushed branch in a disposable worktree lets parallel cloud sessions
 // start cleanly from origin without colliding or touching the user's local checkout.
-async function prepareIsolatedCloudWorktree(cwd, prompt, env) {
+async function prepareIsolatedCloudWorktree(
+  cwd: string,
+  prompt: string,
+  env: NodeJS.ProcessEnv,
+): Promise<IsolatedWorktree | null> {
   if (env.CLOUD_ACP_AUTO_BRANCH !== "1") return null;
   const repo = await readGitOriginSlug(cwd).catch(() => null);
   if (!repo) return null;
@@ -944,7 +1086,7 @@ async function prepareIsolatedCloudWorktree(cwd, prompt, env) {
   let worktreeAdded = false;
   let branchPushed = false;
 
-  const cleanup = async ({ deleteRemote = false } = {}) => {
+  const cleanup = async ({ deleteRemote = false }: { deleteRemote?: boolean } = {}): Promise<void> => {
     if (deleteRemote && branchPushed) {
       await execFile("git", ["-C", cwd, "push", "-q", "--no-verify", "origin", "--delete", branch], { timeout: 15_000 }).catch(() => {});
     }
@@ -968,7 +1110,7 @@ async function prepareIsolatedCloudWorktree(cwd, prompt, env) {
   }
 }
 
-async function claude(turn, env) {
+async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
   const binary = env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const trimmed = turn.prompt.trim();
 
@@ -1023,7 +1165,7 @@ async function claude(turn, env) {
       return;
     }
 
-    let response;
+    let response: Record<string, unknown> | undefined;
     const result = await run(
       binary,
       ["-p", "--cloud", turn.remoteId, "--output-format", "json"],
@@ -1031,7 +1173,8 @@ async function claude(turn, env) {
       (line) => { response = parseJson(line) ?? response; },
       { timeout: 120_000, input: turn.prompt },
     );
-    requireSuccess(result, response?.ok === true && response.session_id === turn.remoteId, response?.error, "Claude Cloud follow-up");
+    const errorMsg = typeof response?.error === "string" ? response.error : undefined;
+    requireSuccess(result, response?.ok === true && response.session_id === turn.remoteId, errorMsg, "Claude Cloud follow-up");
 
     const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
     if (!canPoll) {
@@ -1066,8 +1209,8 @@ async function claude(turn, env) {
     environment: launchEnv,
     name: launchName,
   });
-  const launchTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
-  let sessionId;
+  const launchTurn: ProviderTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
+  let sessionId: string | undefined;
   let output = "";
   try {
     const result = await run(
@@ -1088,7 +1231,7 @@ async function claude(turn, env) {
           }
           sessionId = id;
           turn.remoteId = id;
-          const metaParts = [];
+          const metaParts: string[] = [];
           if (isolated) metaParts.push(`Branch: \`${isolated.branch}\``);
           if (launchModel && launchModel !== "default") metaParts.push(`Model: \`${launchModel}\``);
           if (launchEffort) metaParts.push(`Effort: \`${launchEffort}\``);
@@ -1105,7 +1248,7 @@ async function claude(turn, env) {
   }
 
   const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
-  if (canPoll) {
+  if (canPoll && sessionId) {
     await turn.emit("\n\n");
     const outcome = await watchClaudeUntilDone(turn, env, {
       requireNewEvent: false,
@@ -1122,7 +1265,7 @@ async function claude(turn, env) {
           `Review with \`git fetch origin ${finalBranch} && git diff origin/${isolated.baseRef}...origin/${finalBranch}\`${prPart} · ${claudeLink(sessionId)}\n`,
         );
       } else if (finalBranch || prUrl) {
-        const summaryParts = [];
+        const summaryParts: string[] = [];
         if (finalBranch) summaryParts.push(`Branch: \`${finalBranch}\``);
         if (prUrl) summaryParts.push(`PR: ${prUrl}`);
         summaryParts.push(claudeLink(sessionId));
@@ -1132,7 +1275,7 @@ async function claude(turn, env) {
   }
 }
 
-async function loadClaudeSession({ session, sessions, emitUpdate, env, signal }) {
+async function loadClaudeSession({ session, sessions, emitUpdate, env, signal }: SessionLoaderContext): Promise<void> {
   if (!session.remoteId) return;
   let transcript = await sessions.getTranscript(session.remoteId);
   const maxAgeMs = Number(env.CLOUD_ACP_CACHE_TTL_MS ?? 60_000);
@@ -1157,7 +1300,7 @@ async function loadClaudeSession({ session, sessions, emitUpdate, env, signal })
           sessionUpdate: "agent_message_chunk",
           content: {
             type: "text",
-            text: `Claude Cloud session: ${claudeLink(session.remoteId)}\nCould not fetch transcript right now: ${error.message}`,
+            text: `Claude Cloud session: ${claudeLink(session.remoteId)}\nCould not fetch transcript right now: ${error instanceof Error ? error.message : String(error)}`,
           },
         });
         return;
@@ -1199,7 +1342,7 @@ async function loadClaudeSession({ session, sessions, emitUpdate, env, signal })
   await sessions.save(session);
 }
 
-async function loadCodexSession({ session, emitUpdate }) {
+async function loadCodexSession({ session, emitUpdate }: SessionLoaderContext): Promise<void> {
   if (!session.remoteId) return;
   await emitUpdate({
     sessionUpdate: "agent_message_chunk",
@@ -1210,5 +1353,12 @@ async function loadCodexSession({ session, emitUpdate }) {
   });
 }
 
-export const providers = { codex, claude };
-export const loaders = { codex: loadCodexSession, claude: loadClaudeSession };
+export const providers: Record<ProviderName, (turn: ProviderTurn, env: NodeJS.ProcessEnv) => Promise<void>> = {
+  codex,
+  claude,
+};
+
+export const loaders: Record<ProviderName, (ctx: SessionLoaderContext) => Promise<void>> = {
+  codex: loadCodexSession,
+  claude: loadClaudeSession,
+};

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
@@ -14,8 +14,8 @@ import {
   getCloudSessionTranscript,
   listCloudSessions,
   sanitizeClaudeRpcEnv,
-} from "../src/claude-cloud-client.mjs";
-import { fetchClaudeTranscript, resolveRepoForSession } from "../src/claude-transcript.mjs";
+} from "../dist/claude-cloud-client.js";
+import { fetchClaudeTranscript, resolveRepoForSession } from "../dist/claude-transcript.js";
 import {
   applyClaudeConfigOption,
   applyCodexConfigOption,
@@ -23,21 +23,21 @@ import {
   buildCodexSessionConfig,
   checkLocalGitCloudNotice,
   sessionNameFromPrompt,
-} from "../src/providers.mjs";
-import { Sessions } from "../src/sessions.mjs";
-import { discoverCloudSessions } from "../src/t3-sync.mjs";
+} from "../dist/providers.js";
+import { Sessions, type SessionRecord } from "../dist/sessions.js";
+import { discoverCloudSessions } from "../dist/t3-sync.js";
 
 const execFile = promisify(execFileCallback);
-const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
-const fixture = fileURLToPath(new URL("./provider-fixture.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const fixture = fileURLToPath(new URL("./provider-fixture.js", import.meta.url));
 
-async function makeTempDir(t, prefix = "cloud-acp-rpc-") {
+async function makeTempDir(t: TestContext, prefix = "cloud-acp-rpc-"): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
 
-async function initDemoRepo(dir, slug = "example/demo-repo") {
+async function initDemoRepo(dir: string, slug = "example/demo-repo"): Promise<void> {
   await mkdir(dir, { recursive: true });
   await execFile("git", ["init", "-q", "-b", "main", dir]);
   await execFile("git", ["-C", dir, "config", "user.email", "test@example.com"]);
@@ -102,7 +102,6 @@ test("getCloudSession, getCloudSessionTranscript, and fetchClaudeTranscript use 
   const raw = await getCloudSessionTranscript("session_CloudActive1", { claudeBin: fixture, env: rpcEnv });
   assert.equal(raw.entries.length, 2);
 
-  // Fast RPC works even without a local cwd checkout!
   const rpcTranscript = await fetchClaudeTranscript({
     remoteId: "session_CloudActive1",
     claudeBin: fixture,
@@ -114,7 +113,6 @@ test("getCloudSession, getCloudSessionTranscript, and fetchClaudeTranscript use 
   assert.equal(rpcTranscript.branch, "claude/mobile-fix-v2");
   assert.equal(rpcTranscript.events.length, 2);
 
-  // When RPC is unavailable (default fixture exits 1), fetchClaudeTranscript falls back to --teleport cleanly.
   const configDir = join(root, "claude-config");
   const fallbackTranscript = await fetchClaudeTranscript({
     remoteId: "session_Test123",
@@ -123,7 +121,7 @@ test("getCloudSession, getCloudSessionTranscript, and fetchClaudeTranscript use 
     claudeConfigDir: configDir,
     env: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
   });
-  assert.equal(fallbackTranscript.source, undefined);
+  assert.equal(fallbackTranscript.source, "teleport");
   assert.equal(fallbackTranscript.repo, "example/demo-repo");
   assert.equal(fallbackTranscript.branch, "main");
   assert.equal(fallbackTranscript.turnComplete, true);
@@ -145,19 +143,19 @@ test("discoverCloudSessions, list --cloud, sync --discover --dry-run, and ACP se
     CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
   };
 
-  // CLI: cloud-acp list --cloud --json
   const listOut = await execFile(process.execPath, [cli, "list", "--cloud", "--json"], { env });
-  const listParsed = JSON.parse(listOut.stdout);
+  const listParsed = JSON.parse(listOut.stdout) as { sessions: Array<{ remoteId: string }> };
   assert.equal(listParsed.sessions.length, 1);
   assert.equal(listParsed.sessions[0].remoteId, "session_CloudActive1");
 
-  // CLI: cloud-acp sync --discover --dry-run --json
   const syncOut = await execFile(process.execPath, [cli, "sync", "--discover", "--dry-run", "--json"], { env });
-  const syncParsed = JSON.parse(syncOut.stdout);
+  const syncParsed = JSON.parse(syncOut.stdout) as {
+    discovered: number;
+    results: Array<{ remoteId: string; action: string }>;
+  };
   assert.equal(syncParsed.discovered, 1);
   assert.equal(syncParsed.results.some((r) => r.remoteId === "session_CloudActive1" && r.action === "would_discover"), true);
 
-  // Programmatic discovery + ACP session/list live merge
   const sessions = new Sessions(join(stateDir, "claude"));
   const disc = await discoverCloudSessions({
     sessions,
@@ -174,31 +172,31 @@ test("discoverCloudSessions, list --cloud, sync --discover --dry-run, and ACP se
   });
   t.after(() => child.kill());
   const connection = acp.client({ name: "cloud-acp-test" })
-    .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+    .connect(acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    ));
   await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
   const listed = await connection.agent.request("session/list", { cwd: repoDir });
   assert.equal(listed.sessions.length, 1);
-  assert.match(listed.sessions[0].title, /^\[needs approval\] Fix mobile layout/);
+  assert.match(listed.sessions[0].title || "", /^\[needs approval\] Fix mobile layout/);
   child.stdin.end();
   assert.deepEqual(await once(child, "exit"), [0, null]);
 });
 
 test("Claude environment option, session naming, upfront git notice, and Codex config options work", async (t) => {
-  // Session name helper
   assert.equal(sessionNameFromPrompt("# Fix bug\nmore details"), "Fix bug");
-  assert.ok(sessionNameFromPrompt("a".repeat(80)).endsWith("..."));
+  assert.ok(sessionNameFromPrompt("a".repeat(80))?.endsWith("..."));
 
-  // Claude environment config option
   const claudeEnv = { CLOUD_ACP_CLAUDE_ENVS: "ccpool_prod=Prod Runner,ccpool_dev=Dev Runner" };
-  const claudeSession = {};
+  const claudeSession: Partial<SessionRecord> = {};
   const claudeCfg = buildClaudeSessionConfig(claudeSession, claudeEnv);
   const envOpt = claudeCfg.configOptions.find((opt) => opt.id === "environment");
-  assert.ok(envOpt);
+  assert.ok(envOpt && envOpt.type === "select");
   assert.equal(envOpt.options.length, 3);
   const updatedClaude = applyClaudeConfigOption(claudeSession, "environment", "ccpool_prod", claudeEnv);
-  assert.equal(updatedClaude.configOptions.find((opt) => opt.id === "environment").currentValue, "ccpool_prod");
+  assert.equal(updatedClaude.configOptions.find((opt) => opt.id === "environment")?.currentValue, "ccpool_prod");
 
-  // Upfront git notice on dirty tracked file
   const root = await makeTempDir(t);
   const repoDir = join(root, "dirty-repo");
   await initDemoRepo(repoDir);
@@ -207,7 +205,6 @@ test("Claude environment option, session naming, upfront git notice, and Codex c
   const notice = await checkLocalGitCloudNotice(repoDir);
   assert.match(notice || "", /1 uncommitted tracked file/);
 
-  // Codex config options & CLI args (--env, --model, --effort)
   const codexEnv = {
     ...process.env,
     CLOUD_ACP_STATE_DIR: join(root, "codex-state"),
@@ -216,7 +213,7 @@ test("Claude environment option, session naming, upfront git notice, and Codex c
     CLOUD_ACP_CODEX_ENVS: "env_prod=Production",
     CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS: "1",
   };
-  const codexSession = {};
+  const codexSession: Partial<SessionRecord> = {};
   const codexCfg = buildCodexSessionConfig(codexSession, codexEnv);
   assert.deepEqual(codexCfg.configOptions.map((o) => o.id), ["model", "thought_level", "environment"]);
   applyCodexConfigOption(codexSession, "model", "gpt-5.4", codexEnv);
@@ -226,21 +223,25 @@ test("Claude environment option, session naming, upfront git notice, and Codex c
   assert.equal(codexSession.selectedEffort, "xhigh");
   assert.equal(codexSession.selectedEnvironment, "env_prod");
 
-  // End-to-end ACP session/set_config_option + prompt for Codex Cloud
   const child = spawn(process.execPath, [cli, "codex"], {
     env: codexEnv,
     stdio: ["pipe", "pipe", "inherit"],
   });
   t.after(() => child.kill());
-  const chunks = [];
+  const chunks: string[] = [];
   const connection = acp.client({ name: "cloud-acp-test" })
     .onNotification("session/update", ({ params }) => {
-      if (params.update.sessionUpdate === "agent_message_chunk") chunks.push(params.update.content.text);
+      if (params.update.sessionUpdate === "agent_message_chunk" && params.update.content.type === "text") {
+        chunks.push(params.update.content.text);
+      }
     })
-    .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+    .connect(acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    ));
   await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
   const created = await connection.agent.request("session/new", { cwd: repoDir, mcpServers: [] });
-  assert.equal(created.configOptions.length, 3);
+  assert.equal(created.configOptions?.length, 3);
   await connection.agent.request("session/set_config_option", {
     sessionId: created.sessionId,
     configId: "model",

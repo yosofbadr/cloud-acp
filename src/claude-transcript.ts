@@ -3,7 +3,8 @@ import { rmSync, rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
-import { getCloudSession, getCloudSessionTranscript } from "./claude-cloud-client.mjs";
+import type { SessionUpdate, ToolCallContent, ToolKind } from "@agentclientprotocol/sdk";
+import { getCloudSession, getCloudSessionTranscript } from "./claude-cloud-client.js";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
 const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+|(?:^|[\s/]))((?:session|cse)_[A-Za-z0-9]+)\b/;
@@ -15,7 +16,7 @@ const compactSummaryPrefix = "This session is being continued from a previous co
 const orphanedShellNotice = "Background shell command didn't finish before the previous session ended";
 const teleportUnfinishedToolPrefix = "[Tool call result not in this copy:";
 
-const IMAGE_MIME_EXTENSIONS = {
+const IMAGE_MIME_EXTENSIONS: Record<string, string> = {
   "image/png": ".png",
   "image/jpeg": ".jpg",
   "image/jpg": ".jpg",
@@ -47,12 +48,110 @@ const MAX_TOOL_OUTPUT_CHARS = 12_000;
 const MAX_COMPACT_PROMPT_LINES = 4;
 const MAX_COMPACT_PROMPT_CHARS = 280;
 
+export interface TranscriptImage {
+  mimeType: string;
+  data?: string;
+  localPath?: string;
+  remotePath?: string;
+}
+
+export interface UserTranscriptEvent {
+  key: string;
+  kind: "user";
+  timestamp: string | null;
+  text: string;
+}
+
+export interface ThoughtTranscriptEvent {
+  key: string;
+  kind: "thought";
+  timestamp: string | null;
+  text: string;
+}
+
+export interface ToolCallTranscriptEvent {
+  key: string;
+  kind: "tool_call";
+  toolCallId: string;
+  timestamp: string | null;
+  name: string;
+  input: Record<string, unknown>;
+  localImagePath?: string;
+}
+
+export interface ToolResultTranscriptEvent {
+  key: string;
+  kind: "tool_result";
+  toolCallId: string;
+  timestamp: string | null;
+  output: string;
+  isError: boolean;
+  images?: TranscriptImage[];
+}
+
+export interface AssistantTranscriptEvent {
+  key: string;
+  kind: "assistant";
+  timestamp: string | null;
+  text: string;
+  model: string | null;
+}
+
+export type TranscriptEvent =
+  | UserTranscriptEvent
+  | ThoughtTranscriptEvent
+  | ToolCallTranscriptEvent
+  | ToolResultTranscriptEvent
+  | AssistantTranscriptEvent;
+
+export interface ParsedClaudeTranscript {
+  title: string | null;
+  branch: string | null;
+  model: string | null;
+  vmSessionId: string | null;
+  lastTimestamp: string | null;
+  turnComplete: boolean;
+  hasStopMarker: boolean;
+  events: TranscriptEvent[];
+}
+
+export interface ClaudeTranscript extends ParsedClaudeTranscript {
+  remoteId: string;
+  repo: string | null;
+  status?: string | null;
+  workerStatus?: string | null;
+  requiresAction?: boolean;
+  source?: "cloud_rpc" | "teleport";
+  fetchedAt: string;
+}
+
+export type EmitSessionUpdate = (update: SessionUpdate) => Promise<void> | void;
+
+export interface EmitTranscriptOptions {
+  mode?: "prompt" | "load";
+  suppressUserPrompt?: string;
+  fullPrompt?: boolean;
+  allEvents?: TranscriptEvent[];
+  skipToolCallIds?: Set<string>;
+  skipToolResultIds?: Set<string>;
+}
+
+export interface FetchClaudeTranscriptOptions {
+  remoteId: string;
+  cwd?: string | null;
+  claudeBin?: string;
+  claudeConfigDir?: string;
+  mediaDir?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
 // Track in-flight temp directories and temporary teleport transcripts so SIGINT/SIGTERM leaves nothing behind.
-const activeTempDirs = new Set();
-const activeTempFiles = new Set();
+const activeTempDirs = new Set<string>();
+const activeTempFiles = new Set<string>();
 let signalCleanupRegistered = false;
 
-function cleanupActiveTempSync() {
+function cleanupActiveTempSync(): void {
   for (const file of activeTempFiles) {
     try { rmSync(file, { force: true }); } catch {}
     try { rmdirSync(dirname(file)); } catch {}
@@ -64,11 +163,11 @@ function cleanupActiveTempSync() {
   activeTempDirs.clear();
 }
 
-function registerSignalCleanup() {
+function registerSignalCleanup(): void {
   if (signalCleanupRegistered) return;
   signalCleanupRegistered = true;
   process.once("exit", cleanupActiveTempSync);
-  for (const sig of ["SIGINT", "SIGTERM"]) {
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.once(sig, () => {
       cleanupActiveTempSync();
       process.exit(sig === "SIGINT" ? 130 : 143);
@@ -76,27 +175,31 @@ function registerSignalCleanup() {
   }
 }
 
-export function claudeLink(sessionId) {
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function claudeLink(sessionId: string): string {
   return "https://claude.ai/code/" + sessionId;
 }
 
-export function extractClaudeSessionId(text) {
+export function extractClaudeSessionId(text: unknown): string | null {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
   if (claudeSessionIdPattern.test(trimmed)) return trimmed;
   return trimmed.match(claudeSessionIdInText)?.[1] ?? null;
 }
 
-export function extractAllClaudeSessionIds(text) {
+export function extractAllClaudeSessionIds(text: unknown): string[] {
   if (typeof text !== "string") return [];
-  const found = new Set();
+  const found = new Set<string>();
   for (const match of text.matchAll(claudeSessionIdsGlobal)) {
-    found.add(match[1]);
+    if (match[1]) found.add(match[1]);
   }
   return [...found];
 }
 
-export function parseRepoSlug(remoteUrl) {
+export function parseRepoSlug(remoteUrl: unknown): string | null {
   if (typeof remoteUrl !== "string") return null;
   const trimmed = remoteUrl.trim().replace(/\.git$/i, "").replace(/\/+$/, "");
   const ssh = trimmed.match(/^(?:ssh:\/\/)?git@[^:/]+[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/);
@@ -107,7 +210,7 @@ export function parseRepoSlug(remoteUrl) {
   return null;
 }
 
-function parseOriginFromGitConfig(text) {
+function parseOriginFromGitConfig(text: string): string | null {
   let inOrigin = false;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -125,7 +228,7 @@ function parseOriginFromGitConfig(text) {
   return null;
 }
 
-async function resolveGitConfigPath(repoDir) {
+async function resolveGitConfigPath(repoDir: string): Promise<string | null> {
   const dotGit = join(repoDir, ".git");
   const info = await stat(dotGit).catch(() => null);
   if (!info) return null;
@@ -143,7 +246,7 @@ async function resolveGitConfigPath(repoDir) {
   return join(gitdir, "config");
 }
 
-export async function readGitOriginSlug(repoDir) {
+export async function readGitOriginSlug(repoDir: string): Promise<string | null> {
   const configPath = await resolveGitConfigPath(repoDir);
   if (!configPath) return null;
   const text = await readFile(configPath, "utf8").catch(() => "");
@@ -151,11 +254,11 @@ export async function readGitOriginSlug(repoDir) {
   return parseRepoSlug(url);
 }
 
-export async function isGitRepoWithOrigin(repoDir) {
+export async function isGitRepoWithOrigin(repoDir: string): Promise<boolean> {
   return Boolean(await readGitOriginSlug(repoDir));
 }
 
-export function defaultWorkspaceRoots(env = process.env) {
+export function defaultWorkspaceRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   if (env.CLOUD_ACP_WORKSPACE_ROOTS) {
     return env.CLOUD_ACP_WORKSPACE_ROOTS.split(":").map((p) => p.trim()).filter(Boolean);
   }
@@ -173,13 +276,16 @@ export function defaultWorkspaceRoots(env = process.env) {
   ];
 }
 
-export async function findLocalRepoBySlug(slug, { searchRoots = defaultWorkspaceRoots(), extraPaths = [] } = {}) {
+export async function findLocalRepoBySlug(
+  slug: string,
+  { searchRoots = defaultWorkspaceRoots(), extraPaths = [] }: { searchRoots?: string[]; extraPaths?: string[] } = {},
+): Promise<string | null> {
   const target = parseRepoSlug(slug);
   if (!target) return null;
 
-  const candidates = [];
-  const seen = new Set();
-  const addCandidate = (dir) => {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (dir: string): void => {
     const normalized = resolve(dir);
     if (!seen.has(normalized)) {
       seen.add(normalized);
@@ -217,14 +323,26 @@ export async function findLocalRepoBySlug(slug, { searchRoots = defaultWorkspace
   return null;
 }
 
-function formatSpawnError(command, error) {
+function formatSpawnError(command: string, error: NodeJS.ErrnoException): Error {
   if (error?.code === "ENOENT") {
     return new Error(`Could not find '${command}' on PATH. Install it or override its path via environment variable.`);
   }
   return error;
 }
 
-function execCollect(command, args, { cwd, env, timeout = 120_000, signal } = {}) {
+interface ExecCollectResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+function execCollect(
+  command: string,
+  args: string[],
+  { cwd, env, timeout = 120_000, signal }: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {},
+): Promise<ExecCollectResult> {
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
       rejectPromise(signal.reason ?? new Error("Aborted"));
@@ -237,27 +355,29 @@ function execCollect(command, args, { cwd, env, timeout = 120_000, signal } = {}
     });
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-16_000);
     });
 
-    let killTimer;
+    let killTimer: NodeJS.Timeout | undefined;
     let timedOut = false;
-    const stop = () => {
+    const stop = (): void => {
       if (killTimer) return;
       child.kill("SIGTERM");
       killTimer = setTimeout(() => child.kill("SIGKILL"), 5000).unref();
     };
-    const timeoutTimer = timeout && setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, timeout).unref();
+    const timeoutTimer = timeout
+      ? setTimeout(() => {
+          timedOut = true;
+          stop();
+        }, timeout).unref()
+      : undefined;
     signal?.addEventListener("abort", stop, { once: true });
 
-    child.once("error", (error) => {
+    child.once("error", (error: NodeJS.ErrnoException) => {
       signal?.removeEventListener("abort", stop);
       clearTimeout(timeoutTimer);
       clearTimeout(killTimer);
@@ -276,7 +396,7 @@ function execCollect(command, args, { cwd, env, timeout = 120_000, signal } = {}
   });
 }
 
-function parseLastJsonValue(stdout) {
+function parseLastJsonValue(stdout: string): unknown {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
   try {
@@ -296,7 +416,7 @@ function parseLastJsonValue(stdout) {
   }
 }
 
-async function findTranscriptFile(projectsDir, localSessionId) {
+async function findTranscriptFile(projectsDir: string, localSessionId: string): Promise<string | null> {
   const filename = `${localSessionId}.jsonl`;
   const dirs = await readdir(projectsDir, { withFileTypes: true }).catch(() => []);
   for (const entry of dirs) {
@@ -308,13 +428,13 @@ async function findTranscriptFile(projectsDir, localSessionId) {
   return null;
 }
 
-function stringifyToolResultContent(content) {
+function stringifyToolResultContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content
       .map((item) => {
         if (typeof item === "string") return item;
-        if (item && typeof item.text === "string") return item.text;
+        if (isObject(item) && typeof item.text === "string") return item.text;
         return "";
       })
       .filter(Boolean)
@@ -326,12 +446,12 @@ function stringifyToolResultContent(content) {
   return "";
 }
 
-function extractToolResultImages(content) {
+function extractToolResultImages(content: unknown): TranscriptImage[] {
   if (!Array.isArray(content)) return [];
-  const images = [];
+  const images: TranscriptImage[] = [];
   for (const item of content) {
-    if (!item || typeof item !== "object" || item.type !== "image") continue;
-    const source = item.source && typeof item.source === "object" ? item.source : null;
+    if (!isObject(item) || item.type !== "image") continue;
+    const source = isObject(item.source) ? item.source : null;
     if (source && source.type !== "base64") continue;
     const rawMime = source ? source.media_type : (item.mimeType ?? item.media_type);
     const data = source ? source.data : item.data;
@@ -344,13 +464,13 @@ function extractToolResultImages(content) {
   return images;
 }
 
-function truncateText(text, maxChars) {
+function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const omitted = text.length - maxChars;
   return `${text.slice(0, maxChars)}\n... (${omitted} characters omitted)`;
 }
 
-function isLocalTeleportNoise(text) {
+function isLocalTeleportNoise(text: string): boolean {
   if (!text || !text.trim()) return true;
   if (text.startsWith(teleportContinuePrefix)) return true;
   if (text.startsWith(compactSummaryPrefix)) return true;
@@ -359,20 +479,20 @@ function isLocalTeleportNoise(text) {
   return false;
 }
 
-export function parseClaudeTranscriptRecords(records) {
-  const events = [];
-  let branch = null;
-  let model = null;
-  let title = null;
-  let customTitle = null;
-  let vmSessionId = null;
-  let lastTimestamp = null;
+export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTranscript {
+  const events: TranscriptEvent[] = [];
+  let branch: string | null = null;
+  let model: string | null = null;
+  let title: string | null = null;
+  let customTitle: string | null = null;
+  let vmSessionId: string | null = null;
+  let lastTimestamp: string | null = null;
   let turnComplete = false;
   let hasStopMarker = false;
 
   for (let lineIndex = 0; lineIndex < records.length; lineIndex += 1) {
     const record = records[lineIndex];
-    if (!record || typeof record !== "object") continue;
+    if (!isObject(record)) continue;
 
     if (typeof record.customTitle === "string" && record.customTitle.trim()) {
       customTitle = record.customTitle.trim();
@@ -389,19 +509,20 @@ export function parseClaudeTranscriptRecords(records) {
     if (record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) continue;
 
     if (record.type === "system") {
-      if (STOP_SYSTEM_SUBTYPES.has(record.subtype) && events.length > 0) {
+      if (typeof record.subtype === "string" && STOP_SYSTEM_SUBTYPES.has(record.subtype) && events.length > 0) {
         turnComplete = true;
         hasStopMarker = true;
       }
       continue;
     }
-    if (IGNORED_RECORD_TYPES.has(record.type)) continue;
+    if (typeof record.type === "string" && IGNORED_RECORD_TYPES.has(record.type)) continue;
 
     const timestamp = typeof record.timestamp === "string" ? record.timestamp : null;
     const recordId = typeof record.uuid === "string" ? record.uuid : `line-${lineIndex}`;
+    const message = isObject(record.message) ? record.message : null;
 
     if (record.type === "user") {
-      const content = record.message?.content;
+      const content = message?.content;
       if (typeof content === "string") {
         if (isLocalTeleportNoise(content)) continue;
         if (timestamp) lastTimestamp = timestamp;
@@ -414,10 +535,10 @@ export function parseClaudeTranscriptRecords(records) {
           text: content.trim(),
         });
       } else if (Array.isArray(content)) {
-        const textParts = [];
+        const textParts: string[] = [];
         for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
           const block = content[blockIndex];
-          if (!block || typeof block !== "object") continue;
+          if (!isObject(block)) continue;
           if (block.type === "text" && typeof block.text === "string") {
             if (!isLocalTeleportNoise(block.text)) textParts.push(block.text);
           } else if (block.type === "tool_result") {
@@ -431,7 +552,7 @@ export function parseClaudeTranscriptRecords(records) {
             if (timestamp) lastTimestamp = timestamp;
             turnComplete = false;
             hasStopMarker = false;
-            const resultEvent = {
+            const resultEvent: ToolResultTranscriptEvent = {
               key: `${recordId}:${blockIndex}:tool_result`,
               kind: "tool_result",
               toolCallId: typeof block.tool_use_id === "string" ? block.tool_use_id : `${recordId}:${blockIndex}`,
@@ -460,11 +581,11 @@ export function parseClaudeTranscriptRecords(records) {
     }
 
     if (record.type === "assistant") {
-      const msgModel = typeof record.message?.model === "string" ? record.message.model : null;
+      const msgModel = typeof message?.model === "string" ? message.model : null;
       if (msgModel === "<synthetic>") continue;
       if (msgModel) model = msgModel;
 
-      const content = record.message?.content;
+      const content = message?.content;
       if (typeof content === "string") {
         if (content.trim()) {
           if (timestamp) lastTimestamp = timestamp;
@@ -481,7 +602,7 @@ export function parseClaudeTranscriptRecords(records) {
       } else if (Array.isArray(content)) {
         for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
           const block = content[blockIndex];
-          if (!block || typeof block !== "object") continue;
+          if (!isObject(block)) continue;
           if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
             if (timestamp) lastTimestamp = timestamp;
             events.push({
@@ -500,7 +621,7 @@ export function parseClaudeTranscriptRecords(records) {
               toolCallId: typeof block.id === "string" ? block.id : `${recordId}:${blockIndex}`,
               timestamp,
               name: block.name,
-              input: block.input ?? {},
+              input: isObject(block.input) ? block.input : {},
             });
           } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
             if (timestamp) lastTimestamp = timestamp;
@@ -519,7 +640,7 @@ export function parseClaudeTranscriptRecords(records) {
     }
   }
 
-  const firstUser = events.find((event) => event.kind === "user");
+  const firstUser = events.find((event): event is UserTranscriptEvent => event.kind === "user");
   const derivedTitle = firstUser
     ? firstUser.text.split(/\r?\n/)[0].trim().slice(0, 80)
     : null;
@@ -536,14 +657,14 @@ export function parseClaudeTranscriptRecords(records) {
   };
 }
 
-export function parseClaudeTranscript(jsonlText) {
-  const records = [];
+export function parseClaudeTranscript(jsonlText: string): ParsedClaudeTranscript {
+  const records: unknown[] = [];
   for (const rawLine of String(jsonlText || "").split(/\r?\n/)) {
     const raw = rawLine.trim();
     if (!raw) continue;
     try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") records.push(parsed);
+      const parsed: unknown = JSON.parse(raw);
+      if (isObject(parsed)) records.push(parsed);
     } catch {
       continue;
     }
@@ -551,12 +672,15 @@ export function parseClaudeTranscript(jsonlText) {
   return parseClaudeTranscriptRecords(records);
 }
 
-export async function resolveRepoForSession(remoteId, {
-  claudeBin = "claude",
-  claudeConfigDir,
-  env = process.env,
-  signal,
-} = {}) {
+export async function resolveRepoForSession(
+  remoteId: string,
+  {
+    claudeBin = "claude",
+    claudeConfigDir,
+    env = process.env,
+    signal,
+  }: { claudeBin?: string; claudeConfigDir?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<string | null> {
   if (!claudeSessionIdPattern.test(remoteId)) {
     throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
   }
@@ -593,17 +717,17 @@ export async function resolveRepoForSession(remoteId, {
   }
 }
 
-function sanitizeSegment(value, fallback) {
+function sanitizeSegment(value: string, fallback: string): string {
   const cleaned = String(value || "").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 80);
   return cleaned || fallback;
 }
 
 const IMAGE_FILE_EXT_PATTERN = /\.(?:png|jpe?g|webp|gif)$/i;
 
-function splitShellSegments(command) {
-  const segments = [];
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
   let current = "";
-  let quote = null;
+  let quote: string | null = null;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote) {
@@ -633,10 +757,10 @@ function splitShellSegments(command) {
   return segments;
 }
 
-function tokenizeShellSegment(segment) {
-  const tokens = [];
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
   let current = "";
-  let quote = null;
+  let quote: string | null = null;
   let hasToken = false;
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i];
@@ -680,14 +804,14 @@ function tokenizeShellSegment(segment) {
   return tokens;
 }
 
-function expandShellToken(token, vars) {
+function expandShellToken(token: string, vars: Record<string, string>): string {
   let out = "";
   let pos = 0;
   while (pos < token.length) {
     const litStart = token.indexOf("\0LIT", pos);
     const chunk = litStart === -1 ? token.slice(pos) : token.slice(pos, litStart);
-    out += chunk.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a, b) => {
-      const name = a || b;
+    out += chunk.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a?: string, b?: string) => {
+      const name = a || b || "";
       return Object.hasOwn(vars, name) ? vars[name] : m;
     });
     if (litStart === -1) break;
@@ -702,11 +826,15 @@ function expandShellToken(token, vars) {
   return out;
 }
 
-function normalizeRemotePosixPath(p) {
+function normalizeRemotePosixPath(p: string): string {
   return String(p || "").replace(/^file:\/\//i, "").replace(/\/+/g, "/");
 }
 
-function lookupMaterializedImage(rawPath, currentDir, remoteToLocal) {
+function lookupMaterializedImage(
+  rawPath: string,
+  currentDir: string | null,
+  remoteToLocal: Map<string, string>,
+): { localPath: string; remoteDir: string; remoteBase: string } | null {
   const expanded = normalizeRemotePosixPath(rawPath);
   if (expanded.startsWith("/")) {
     const resolved = posix.normalize(expanded);
@@ -720,7 +848,7 @@ function lookupMaterializedImage(rawPath, currentDir, remoteToLocal) {
   }
   // If `cd` wasn't captured, match a unique materialized image with the same basename.
   const targetBase = posix.basename(expanded);
-  let match = null;
+  let match: { localPath: string; remoteDir: string; remoteBase: string } | null = null;
   for (const [remotePath, localPath] of remoteToLocal.entries()) {
     if (posix.basename(remotePath) === targetBase) {
       if (match) return null;
@@ -732,15 +860,15 @@ function lookupMaterializedImage(rawPath, currentDir, remoteToLocal) {
 
 // Cloud agents frequently Read a temp screenshot (e.g. zz-before.png) and then rename or copy
 // it via Bash (`mv zz-before.png card-before.png`) before embedding the renamed path in Markdown.
-function propagateShellImageAliases(events, remoteToLocal) {
+function propagateShellImageAliases(events: TranscriptEvent[], remoteToLocal: Map<string, string>): void {
   if (remoteToLocal.size === 0) return;
   for (const event of events) {
     if (event.kind !== "tool_call") continue;
     if (event.name !== "Bash" && event.name !== "Shell") continue;
     if (typeof event.input?.command !== "string" || !/\b(?:mv|cp)\b/.test(event.input.command)) continue;
 
-    const vars = {};
-    let currentDir = null;
+    const vars: Record<string, string> = {};
+    let currentDir: string | null = null;
     for (const segment of splitShellSegments(event.input.command)) {
       const rawTokens = tokenizeShellSegment(segment);
       if (rawTokens.length === 0) continue;
@@ -766,7 +894,7 @@ function propagateShellImageAliases(events, remoteToLocal) {
       }
 
       if (cmd !== "mv" && cmd !== "cp") continue;
-      const operands = [];
+      const operands: string[] = [];
       let endFlags = false;
       for (const arg of rest) {
         if (!endFlags && arg === "--") {
@@ -778,7 +906,7 @@ function propagateShellImageAliases(events, remoteToLocal) {
       }
       if (operands.length < 2) continue;
 
-      const dstRaw = normalizeRemotePosixPath(operands.at(-1));
+      const dstRaw = normalizeRemotePosixPath(operands[operands.length - 1]);
       const sources = operands.slice(0, -1);
       const multiTarget = sources.length > 1 || dstRaw.endsWith("/") || !IMAGE_FILE_EXT_PATTERN.test(dstRaw);
 
@@ -798,8 +926,8 @@ function propagateShellImageAliases(events, remoteToLocal) {
   }
 }
 
-function rewriteMarkdownImagePaths(text, remoteToLocal) {
-  return text.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt, rawTarget) => {
+function rewriteMarkdownImagePaths(text: string, remoteToLocal: Map<string, string>): string {
+  return text.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt: string, rawTarget: string) => {
     const trimmed = rawTarget.trim().replace(/^<(.+)>$/, "$1").trim();
     const cleaned = normalizeRemotePosixPath(trimmed);
     const localPath = remoteToLocal.get(cleaned) ?? remoteToLocal.get(posix.normalize(cleaned));
@@ -810,10 +938,13 @@ function rewriteMarkdownImagePaths(text, remoteToLocal) {
 // Cloud VM image paths (such as /tmp screenshots) do not exist locally, so write
 // the base64 bytes from teleported tool_result blocks to local files and strip
 // raw base64 blobs from the cached transcript JSON.
-export async function materializeTranscriptImages(transcript, mediaRoot) {
+export async function materializeTranscriptImages(
+  transcript: ClaudeTranscript,
+  mediaRoot: string,
+): Promise<ClaudeTranscript> {
   if (!mediaRoot || !transcript?.remoteId || !Array.isArray(transcript.events)) return transcript;
 
-  const toolCallsById = new Map();
+  const toolCallsById = new Map<string, ToolCallTranscriptEvent>();
   for (const event of transcript.events) {
     if (event.kind === "tool_call" && event.toolCallId) {
       toolCallsById.set(event.toolCallId, event);
@@ -821,7 +952,7 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
   }
 
   const safeRemoteId = sanitizeSegment(transcript.remoteId, "session");
-  const remoteToLocal = new Map();
+  const remoteToLocal = new Map<string, string>();
 
   for (const event of transcript.events) {
     if (event.kind !== "tool_result" || !Array.isArray(event.images) || event.images.length === 0) continue;
@@ -834,7 +965,7 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
     const stem = rawBase ? rawBase.replace(/\.(?:png|jpe?g|webp|gif)$/i, "") : "image";
     const safeCallId = sanitizeSegment(event.toolCallId, "tool");
     const targetDir = join(mediaRoot, safeRemoteId, safeCallId);
-    const materialized = [];
+    const materialized: TranscriptImage[] = [];
 
     for (let idx = 0; idx < event.images.length; idx += 1) {
       const img = event.images[idx];
@@ -879,7 +1010,7 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
   if (remoteToLocal.size > 0) {
     propagateShellImageAliases(transcript.events, remoteToLocal);
 
-    const resultsByCallId = new Map();
+    const resultsByCallId = new Map<string, ToolResultTranscriptEvent>();
     for (const event of transcript.events) {
       if (event.kind === "tool_result" && event.toolCallId) {
         resultsByCallId.set(event.toolCallId, event);
@@ -889,7 +1020,7 @@ export async function materializeTranscriptImages(transcript, mediaRoot) {
     for (const event of transcript.events) {
       if (event.kind === "tool_call" && event.name === "SendUserFile" && Array.isArray(event.input?.files)) {
         const result = resultsByCallId.get(event.toolCallId);
-        const attached = [];
+        const attached: TranscriptImage[] = [];
         for (const remoteFile of event.input.files) {
           if (typeof remoteFile !== "string") continue;
           const cleaned = normalizeRemotePosixPath(remoteFile);
@@ -919,7 +1050,7 @@ export async function fetchClaudeTranscript({
   mediaDir,
   env = process.env,
   signal,
-} = {}) {
+}: FetchClaudeTranscriptOptions): Promise<ClaudeTranscript> {
   if (!claudeSessionIdPattern.test(remoteId)) {
     throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
   }
@@ -945,7 +1076,7 @@ export async function fetchClaudeTranscript({
         ? false
         : (rpcIdle && parsed.events.length > 0 ? true : parsed.turnComplete);
 
-      const transcript = {
+      const transcript: ClaudeTranscript = {
         remoteId,
         repo: rpcSession?.repo ?? localOriginRepo ?? null,
         branch: rpcSession?.branch || parsed.branch,
@@ -998,7 +1129,7 @@ export async function fetchClaudeTranscript({
   const cloneDir = join(tempDir, "repo");
   const configDir = claudeConfigDir || env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   const projectsDir = join(configDir, "projects");
-  let tempTranscriptFile = null;
+  let tempTranscriptFile: string | null = null;
 
   try {
     // Teleport checks out the session's branch, so run it inside a disposable shared clone.
@@ -1027,7 +1158,7 @@ export async function fetchClaudeTranscript({
     }
     const parsedOutput = parseLastJsonValue(teleport.stdout);
     const lastEntry = Array.isArray(parsedOutput) ? parsedOutput.at(-1) : parsedOutput;
-    const localSessionId = typeof lastEntry?.session_id === "string" ? lastEntry.session_id : null;
+    const localSessionId = isObject(lastEntry) && typeof lastEntry.session_id === "string" ? lastEntry.session_id : null;
     if (teleport.code !== 0 || !localSessionId) {
       const detail = (teleport.stderr || teleport.stdout || `exit code ${teleport.code}`).trim().slice(0, 400);
       const authHint = /login|auth|unauthori[sz]ed|sign in/i.test(detail) ? " Run `claude auth login` and retry." : "";
@@ -1049,7 +1180,7 @@ export async function fetchClaudeTranscript({
     const checkedOutBranch = branchResult.code === 0 ? branchResult.stdout.trim() : "";
     const parsed = parseClaudeTranscript(rawJsonl);
 
-    const transcript = {
+    const transcript: ClaudeTranscript = {
       remoteId,
       repo: parseRepoSlug(originUrl),
       branch: checkedOutBranch || parsed.branch,
@@ -1059,6 +1190,7 @@ export async function fetchClaudeTranscript({
       lastTimestamp: parsed.lastTimestamp,
       turnComplete: parsed.turnComplete,
       hasStopMarker: parsed.hasStopMarker,
+      source: "teleport",
       fetchedAt: new Date().toISOString(),
       events: parsed.events,
     };
@@ -1074,7 +1206,7 @@ export async function fetchClaudeTranscript({
   }
 }
 
-export function toolKindForName(name) {
+export function toolKindForName(name: string): ToolKind {
   switch (name) {
     case "Bash":
     case "Shell":
@@ -1101,8 +1233,8 @@ export function toolKindForName(name) {
   }
 }
 
-export function summarizeToolTitle(name, input) {
-  if (!input || typeof input !== "object") return name;
+export function summarizeToolTitle(name: string, input: unknown): string {
+  if (!isObject(input)) return name;
   const detail =
     typeof input.command === "string" ? input.command
       : typeof input.file_path === "string" ? input.file_path
@@ -1118,7 +1250,7 @@ export function summarizeToolTitle(name, input) {
   return `${name}: ${clipped}`;
 }
 
-export function formatCompactCloudPrompt(text, { fullPrompt = false } = {}) {
+export function formatCompactCloudPrompt(text: string, { fullPrompt = false }: { fullPrompt?: boolean } = {}): string {
   const trimmed = text.trim();
   if (fullPrompt) {
     return trimmed.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
@@ -1127,7 +1259,7 @@ export function formatCompactCloudPrompt(text, { fullPrompt = false } = {}) {
   if (lines.length <= MAX_COMPACT_PROMPT_LINES && trimmed.length <= MAX_COMPACT_PROMPT_CHARS) {
     return lines.map((line) => `> ${line}`).join("\n");
   }
-  const preview = [];
+  const preview: string[] = [];
   let charCount = 0;
   for (const line of lines) {
     if (preview.length >= MAX_COMPACT_PROMPT_LINES || charCount + line.length > MAX_COMPACT_PROMPT_CHARS) {
@@ -1144,8 +1276,8 @@ export function formatCompactCloudPrompt(text, { fullPrompt = false } = {}) {
     : quoted;
 }
 
-function rewriteImageToolInput(input, localPath) {
-  const base = input && typeof input === "object" ? { ...input } : {};
+function rewriteImageToolInput(input: unknown, localPath: string): Record<string, unknown> {
+  const base: Record<string, unknown> = isObject(input) ? { ...input } : {};
   const remotePath =
     typeof base.file_path === "string" ? base.file_path
       : typeof base.path === "string" ? base.path
@@ -1160,7 +1292,7 @@ function rewriteImageToolInput(input, localPath) {
   return base;
 }
 
-async function loadInlineImageBase64(image) {
+async function loadInlineImageBase64(image: TranscriptImage): Promise<string | null> {
   if (typeof image.data === "string" && image.data) {
     return Math.floor(image.data.length * 0.75) <= MAX_INLINE_ACP_IMAGE_BYTES ? image.data : null;
   }
@@ -1174,8 +1306,8 @@ async function loadInlineImageBase64(image) {
 }
 
 export async function emitTranscriptEvents(
-  events,
-  emitUpdate,
+  events: TranscriptEvent[],
+  emitUpdate: EmitSessionUpdate,
   {
     mode = "prompt",
     suppressUserPrompt,
@@ -1183,11 +1315,11 @@ export async function emitTranscriptEvents(
     allEvents,
     skipToolCallIds,
     skipToolResultIds,
-  } = {},
-) {
+  }: EmitTranscriptOptions = {},
+): Promise<void> {
   const contextEvents = allEvents ?? events;
-  const toolCallsById = new Map();
-  const toolResultLocalImageById = new Map();
+  const toolCallsById = new Map<string, ToolCallTranscriptEvent>();
+  const toolResultLocalImageById = new Map<string, string>();
   for (const event of contextEvents) {
     if (event.kind === "tool_call" && event.toolCallId) {
       toolCallsById.set(event.toolCallId, event);
@@ -1237,7 +1369,7 @@ export async function emitTranscriptEvents(
         continue;
       }
       const rawInput = localImagePath ? rewriteImageToolInput(event.input, localImagePath) : event.input;
-      const update = {
+      await emitUpdate({
         sessionUpdate: "tool_call",
         toolCallId: event.toolCallId,
         title: summarizeToolTitle(event.name, event.input),
@@ -1245,18 +1377,15 @@ export async function emitTranscriptEvents(
         kind,
         status: "in_progress",
         rawInput,
-      };
-      if (localImagePath) {
-        update.locations = [{ path: localImagePath }];
-      }
-      await emitUpdate(update);
+        ...(localImagePath ? { locations: [{ path: localImagePath }] } : {}),
+      });
     } else if (event.kind === "tool_result") {
       const hasImages = Array.isArray(event.images) && event.images.length > 0;
       if (skipToolResultIds?.has(event.toolCallId) && !hasImages) {
         continue;
       }
-      const content = [];
-      const rawOutputBlocks = [];
+      const content: ToolCallContent[] = [];
+      const rawOutputBlocks: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [];
       if (event.output) {
         content.push({ type: "content", content: { type: "text", text: event.output } });
         rawOutputBlocks.push({ type: "text", text: event.output });
@@ -1269,26 +1398,27 @@ export async function emitTranscriptEvents(
         for (const img of event.images) {
           const base64 = await loadInlineImageBase64(img);
           if (!base64) continue;
-          const imageBlock = { type: "image", mimeType: img.mimeType, data: base64 };
+          const imageBlock = { type: "image" as const, mimeType: img.mimeType, data: base64 };
           content.push({ type: "content", content: imageBlock });
           if (!isReadCall) rawOutputBlocks.push(imageBlock);
         }
       }
 
-      const update = {
+      await emitUpdate({
         sessionUpdate: "tool_call_update",
         toolCallId: event.toolCallId,
         status: event.isError ? "failed" : "completed",
         content,
-      };
-      if (isReadCall && firstLocalPath) {
-        update.locations = [{ path: firstLocalPath }];
-        update.rawInput = rewriteImageToolInput(matchedCall.input, firstLocalPath);
-      }
-      if (!isReadCall && rawOutputBlocks.some((block) => block.type === "image")) {
-        update.rawOutput = rawOutputBlocks;
-      }
-      await emitUpdate(update);
+        ...(isReadCall && firstLocalPath && matchedCall
+          ? {
+              locations: [{ path: firstLocalPath }],
+              rawInput: rewriteImageToolInput(matchedCall.input, firstLocalPath),
+            }
+          : {}),
+        ...(!isReadCall && rawOutputBlocks.some((block) => block.type === "image")
+          ? { rawOutput: rawOutputBlocks }
+          : {}),
+      });
     } else if (event.kind === "assistant") {
       await emitUpdate({
         sessionUpdate: "agent_message_chunk",
@@ -1298,7 +1428,7 @@ export async function emitTranscriptEvents(
   }
 }
 
-export function formatTranscriptForTerminal(transcript) {
+export function formatTranscriptForTerminal(transcript: ClaudeTranscript): string {
   const lines = [
     `Session:  ${transcript.remoteId}`,
     `Link:     ${claudeLink(transcript.remoteId)}`,

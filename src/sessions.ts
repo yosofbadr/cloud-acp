@@ -1,11 +1,57 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { ClaudeTranscript } from "./claude-transcript.js";
 
 const sessionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const safeRemoteIdPattern = /^[A-Za-z0-9_-]{3,128}$/;
 
-export function sessionIdForRemote(provider, remoteId) {
+export interface SessionRecord {
+  sessionId: string;
+  cwd: string | null;
+  updatedAt: string;
+  remoteId?: string;
+  title?: string | null;
+  status?: string | null;
+  repo?: string | null;
+  branch?: string | null;
+  baseRef?: string | null;
+  vmSessionId?: string | null;
+  url?: string | null;
+  selectedModel?: string;
+  selectedEffort?: string;
+  selectedEnvironment?: string;
+  syncedEventCount?: number;
+  syncedEventKeys?: string[];
+  lastSyncedAt?: string;
+  t3ThreadId?: string | null;
+  t3ProviderId?: string | null;
+  lastT3SyncAt?: string;
+}
+
+export interface UpsertRemoteInfo {
+  remoteId: string;
+  cwd?: string | null;
+  title?: string | null;
+  status?: string | null;
+  repo?: string | null;
+  branch?: string | null;
+  url?: string | null;
+  updatedAt?: string;
+}
+
+export interface SessionListItem {
+  sessionId: string;
+  cwd: string;
+  updatedAt: string;
+  title: string;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+export function sessionIdForRemote(provider: string, remoteId: string): string {
   const hash = createHash("sha256").update(`${provider}:${remoteId}`).digest();
   hash[6] = (hash[6] & 0x0f) | 0x50;
   hash[8] = (hash[8] & 0x3f) | 0x80;
@@ -13,7 +59,7 @@ export function sessionIdForRemote(provider, remoteId) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-async function writeJsonAtomic(destination, value, directory) {
+async function writeJsonAtomic(destination: string, value: unknown, directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = destination + "." + randomUUID();
   try {
@@ -24,7 +70,7 @@ async function writeJsonAtomic(destination, value, directory) {
   }
 }
 
-function formatListTitle(session) {
+function formatListTitle(session: SessionRecord): string {
   const base = session.title || (session.cwd && session.remoteId
     ? `${basename(session.cwd)} / ${session.remoteId.slice(-8)}`
     : session.remoteId || session.sessionId);
@@ -36,7 +82,12 @@ function formatListTitle(session) {
 }
 
 export class Sessions {
-  constructor(directory) {
+  readonly directory: string;
+  readonly transcriptsDirectory: string;
+  readonly mediaDirectory: string;
+  private readonly ephemeral: Map<string, SessionRecord>;
+
+  constructor(directory: string) {
     this.directory = directory;
     this.transcriptsDirectory = join(directory, "transcripts");
     this.mediaDirectory = join(directory, "media");
@@ -45,8 +96,8 @@ export class Sessions {
     this.ephemeral = new Map();
   }
 
-  async create(cwd, defaults = {}) {
-    const session = {
+  async create(cwd: string, defaults: Partial<SessionRecord> = {}): Promise<SessionRecord> {
+    const session: SessionRecord = {
       sessionId: randomUUID(),
       cwd,
       updatedAt: new Date().toISOString(),
@@ -56,18 +107,19 @@ export class Sessions {
     return session;
   }
 
-  async get(sessionId) {
+  async get(sessionId: string): Promise<SessionRecord | undefined> {
     if (!sessionIdPattern.test(sessionId)) return undefined;
     if (this.ephemeral.has(sessionId)) return this.ephemeral.get(sessionId);
     try {
       const raw = await readFile(join(this.directory, sessionId + ".json"), "utf8");
-      return JSON.parse(raw);
+      return JSON.parse(raw) as SessionRecord;
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if (!isErrnoException(error) || error.code !== "ENOENT") throw error;
+      return undefined;
     }
   }
 
-  async save(session) {
+  async save(session: SessionRecord): Promise<void> {
     if (!session.remoteId) {
       this.ephemeral.set(session.sessionId, session);
       return;
@@ -76,9 +128,9 @@ export class Sessions {
     await writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory);
   }
 
-  async pruneEmpty() {
-    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
+  async pruneEmpty(): Promise<number> {
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error: unknown) => {
+      if (!isErrnoException(error) || error.code !== "ENOENT") throw error;
       return [];
     });
     let removed = 0;
@@ -86,7 +138,7 @@ export class Sessions {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const fullPath = join(this.directory, entry.name);
       try {
-        const parsed = JSON.parse(await readFile(fullPath, "utf8"));
+        const parsed = JSON.parse(await readFile(fullPath, "utf8")) as Partial<SessionRecord> | null;
         if (!parsed?.remoteId) {
           await rm(fullPath, { force: true });
           removed += 1;
@@ -98,9 +150,9 @@ export class Sessions {
     return removed;
   }
 
-  async all() {
-    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
+  async all(): Promise<SessionRecord[]> {
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch((error: unknown) => {
+      if (!isErrnoException(error) || error.code !== "ENOENT") throw error;
       return [];
     });
     const sessions = await Promise.all(
@@ -108,21 +160,26 @@ export class Sessions {
         .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
         .map((entry) => this.get(entry.name.slice(0, -5))),
     );
-    return sessions.filter(Boolean).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    return sessions
+      .filter((session): session is SessionRecord => Boolean(session))
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
   }
 
-  async findByRemoteId(remoteId) {
+  async findByRemoteId(remoteId: string): Promise<SessionRecord | undefined> {
     const sessions = await this.all();
     return sessions.find((session) => session.remoteId === remoteId);
   }
 
-  async upsertRemote(provider, info) {
+  async upsertRemote(
+    provider: string,
+    info: UpsertRemoteInfo,
+  ): Promise<{ session: SessionRecord; created: boolean; statusChanged: boolean }> {
     const existing = await this.findByRemoteId(info.remoteId);
     const sessionId = existing?.sessionId ?? sessionIdForRemote(provider, info.remoteId);
     const previous = existing ?? (await this.get(sessionId));
     const now = new Date().toISOString();
     const statusChanged = Boolean(info.status && info.status !== previous?.status);
-    const next = {
+    const next: SessionRecord = {
       ...previous,
       sessionId,
       remoteId: info.remoteId,
@@ -141,10 +198,12 @@ export class Sessions {
     return { session: next, created: !previous, statusChanged };
   }
 
-  async list(cwd) {
+  async list(cwd?: string): Promise<SessionListItem[]> {
     const sessions = await this.all();
     return sessions
-      .filter((session) => session.remoteId && session.cwd && (!cwd || session.cwd === cwd))
+      .filter((session): session is SessionRecord & { remoteId: string; cwd: string } =>
+        Boolean(session.remoteId && session.cwd && (!cwd || session.cwd === cwd)),
+      )
       .map((session) => ({
         sessionId: session.sessionId,
         cwd: session.cwd,
@@ -153,23 +212,24 @@ export class Sessions {
       }));
   }
 
-  transcriptPath(remoteId) {
+  transcriptPath(remoteId: string): string {
     if (!safeRemoteIdPattern.test(remoteId)) {
       throw new Error(`Invalid remote session ID: ${remoteId}`);
     }
     return join(this.transcriptsDirectory, remoteId + ".json");
   }
 
-  async getTranscript(remoteId) {
+  async getTranscript(remoteId: string): Promise<ClaudeTranscript | undefined> {
     try {
       const raw = await readFile(this.transcriptPath(remoteId), "utf8");
-      return JSON.parse(raw);
+      return JSON.parse(raw) as ClaudeTranscript;
     } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+      if (!isErrnoException(error) || error.code !== "ENOENT") throw error;
+      return undefined;
     }
   }
 
-  async saveTranscript(remoteId, transcript) {
+  async saveTranscript(remoteId: string, transcript: ClaudeTranscript): Promise<void> {
     await writeJsonAtomic(this.transcriptPath(remoteId), transcript, this.transcriptsDirectory);
   }
 }
