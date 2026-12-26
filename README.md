@@ -4,7 +4,7 @@
 
 Run Claude Code Cloud and Codex Cloud sessions inside [T3 Code](https://t3.codes), Zed or any other [ACP](https://agentclientprotocol.com) client. Start cloud tasks from the model picker, watch live progress and screenshots, answer approval cards in your thread, and let parent threads wake up automatically when a cloud session finishes.
 
-![Claude Cloud session running inside T3 Code with live approvals and model picker](docs/images/hero.webp)
+![Claude Cloud session running inside T3 Code with a decoded preview screenshot and live command approval](docs/images/hero.webp)
 
 ## Install
 
@@ -34,6 +34,8 @@ For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/
 - **Follow or discover cloud sessions:** paste any `https://claude.ai/code/session_...` URL into a thread, or run `cloud-acp list --cloud` / `cloud-acp sync --discover` to pull in active sessions started on your phone or browser.
 - **Answer approvals in your thread:** with hooks installed, permission prompts from the cloud VM pop up as normal Allow/Deny cards in T3 Code instead of sitting unseen on `claude.ai/code`.
 - **Open CI runs:** run `cloud-acp watch-github owner/repo --failures-only` to open failed CI cloud sessions straight in T3 Code. See [all commands](docs/cli.md).
+
+![Claude Cloud and Codex Cloud in T3 Code's model picker with effort levels](docs/images/model-picker.webp)
 
 ## Good to know
 

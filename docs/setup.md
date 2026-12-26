@@ -16,6 +16,8 @@ cloud-acp setup --install
 
 Pass `--codex` to also register **Codex Cloud** as a separate entry in T3 Code.
 
+![Claude Cloud and Codex Cloud in T3 Code's model picker with effort levels](images/model-picker.webp)
+
 `setup --install` performs four steps:
 1. Generates a `0600` Bearer secret at `~/.cloud-acp/relay-secret`.
 2. Installs and starts the background local hook relay (`launchd` on macOS, `systemd --user` on Linux) on `127.0.0.1:47891`.

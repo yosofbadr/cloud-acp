@@ -1,7 +1,5 @@
 # CLI and configuration
 
-![cloud-acp list --cloud and cloud-acp doctor output](images/cli.webp)
-
 ## Commands
 
 ```sh
