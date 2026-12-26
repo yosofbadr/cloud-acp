@@ -1,0 +1,1012 @@
+import { spawn } from "node:child_process";
+import { rmSync, rmdirSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
+export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
+const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+|(?:^|[\s/]))((?:session|cse)_[A-Za-z0-9]+)\b/;
+const claudeSessionIdsGlobal = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+)((?:session|cse)_[A-Za-z0-9]+)\b/g;
+const teleportRepoPattern = /from a checkout of ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i;
+const localCommandPattern = /^\s*(?:<local-command-caveat>|<local-command-stdout>|<command-name>\/(?:cost|usage)<\/command-name>|<task-notification>)/;
+const teleportContinuePrefix = "This session is being continued from another machine.";
+const compactSummaryPrefix = "This session is being continued from a previous conversation that ran out of context.";
+const orphanedShellNotice = "Background shell command didn't finish before the previous session ended";
+
+const IMAGE_MIME_EXTENSIONS = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_INLINE_ACP_IMAGE_BYTES = 4 * 1024 * 1024;
+
+const IGNORED_RECORD_TYPES = new Set([
+  "api-request-route",
+  "api-request-shape",
+  "attachment",
+  "cost-state",
+  "data-flow-incomplete",
+  "data-flow-records",
+  "derived-from",
+  "file-history-snapshot",
+  "last-prompt",
+  "progress",
+  "queue-operation",
+  "session-owner",
+  "summary",
+  "tools-used",
+]);
+
+const STOP_SYSTEM_SUBTYPES = new Set(["stop_hook_summary", "turn_duration"]);
+const MAX_TOOL_OUTPUT_CHARS = 12_000;
+const MAX_COMPACT_PROMPT_LINES = 4;
+const MAX_COMPACT_PROMPT_CHARS = 280;
+
+// Track in-flight temp directories and temporary teleport transcripts so SIGINT/SIGTERM leaves nothing behind.
+const activeTempDirs = new Set();
+const activeTempFiles = new Set();
+let signalCleanupRegistered = false;
+
+function cleanupActiveTempSync() {
+  for (const file of activeTempFiles) {
+    try { rmSync(file, { force: true }); } catch {}
+    try { rmdirSync(dirname(file)); } catch {}
+  }
+  activeTempFiles.clear();
+  for (const dir of activeTempDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+  activeTempDirs.clear();
+}
+
+function registerSignalCleanup() {
+  if (signalCleanupRegistered) return;
+  signalCleanupRegistered = true;
+  process.once("exit", cleanupActiveTempSync);
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      cleanupActiveTempSync();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  }
+}
+
+export function claudeLink(sessionId) {
+  return "https://claude.ai/code/" + sessionId;
+}
+
+export function extractClaudeSessionId(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (claudeSessionIdPattern.test(trimmed)) return trimmed;
+  return trimmed.match(claudeSessionIdInText)?.[1] ?? null;
+}
+
+export function extractAllClaudeSessionIds(text) {
+  if (typeof text !== "string") return [];
+  const found = new Set();
+  for (const match of text.matchAll(claudeSessionIdsGlobal)) {
+    found.add(match[1]);
+  }
+  return [...found];
+}
+
+export function parseRepoSlug(remoteUrl) {
+  if (typeof remoteUrl !== "string") return null;
+  const trimmed = remoteUrl.trim().replace(/\.git$/i, "").replace(/\/+$/, "");
+  const ssh = trimmed.match(/^(?:ssh:\/\/)?git@[^:/]+[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/);
+  if (ssh) return ssh[1].toLowerCase();
+  const https = trimmed.match(/^https?:\/\/[^/]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/);
+  if (https) return https[1].toLowerCase();
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) return trimmed.toLowerCase();
+  return null;
+}
+
+function parseOriginFromGitConfig(text) {
+  let inOrigin = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const section = line.match(/^\[([^\]]+)\]$/);
+    if (section) {
+      inOrigin = /^remote\s+"origin"$/i.test(section[1].trim());
+      continue;
+    }
+    if (inOrigin) {
+      const match = line.match(/^url\s*=\s*(.+)$/);
+      if (match) return match[1].trim();
+    }
+  }
+  return null;
+}
+
+async function resolveGitConfigPath(repoDir) {
+  const dotGit = join(repoDir, ".git");
+  const info = await stat(dotGit).catch(() => null);
+  if (!info) return null;
+  if (info.isDirectory()) return join(dotGit, "config");
+  if (!info.isFile()) return null;
+  const content = await readFile(dotGit, "utf8").catch(() => "");
+  const gitdirRaw = content.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  if (!gitdirRaw) return null;
+  const gitdir = isAbsolute(gitdirRaw) ? gitdirRaw : resolve(repoDir, gitdirRaw);
+  const commondirRaw = (await readFile(join(gitdir, "commondir"), "utf8").catch(() => "")).trim();
+  if (commondirRaw) {
+    const commondir = isAbsolute(commondirRaw) ? commondirRaw : resolve(gitdir, commondirRaw);
+    return join(commondir, "config");
+  }
+  return join(gitdir, "config");
+}
+
+export async function readGitOriginSlug(repoDir) {
+  const configPath = await resolveGitConfigPath(repoDir);
+  if (!configPath) return null;
+  const text = await readFile(configPath, "utf8").catch(() => "");
+  const url = parseOriginFromGitConfig(text);
+  return parseRepoSlug(url);
+}
+
+export async function isGitRepoWithOrigin(repoDir) {
+  return Boolean(await readGitOriginSlug(repoDir));
+}
+
+export function defaultWorkspaceRoots(env = process.env) {
+  if (env.CLOUD_ACP_WORKSPACE_ROOTS) {
+    return env.CLOUD_ACP_WORKSPACE_ROOTS.split(":").map((p) => p.trim()).filter(Boolean);
+  }
+  const home = homedir();
+  const t3Home = env.T3CODE_HOME || join(home, ".t3");
+  return [
+    process.cwd(),
+    join(t3Home, "projects"),
+    join(home, "Projects"),
+    join(home, "Code"),
+    join(home, "dev"),
+    join(home, "src"),
+    join(home, "workspace"),
+    join(home, "repos"),
+  ];
+}
+
+export async function findLocalRepoBySlug(slug, { searchRoots = defaultWorkspaceRoots(), extraPaths = [] } = {}) {
+  const target = parseRepoSlug(slug);
+  if (!target) return null;
+
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (dir) => {
+    const normalized = resolve(dir);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      candidates.push(normalized);
+    }
+  };
+
+  for (const extra of extraPaths) {
+    if (extra) addCandidate(extra);
+  }
+
+  for (const root of searchRoots) {
+    addCandidate(root);
+    const level1 = await readdir(root, { withFileTypes: true }).catch(() => []);
+    for (const entry of level1) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      const dir1 = join(root, entry.name);
+      addCandidate(dir1);
+      const hasGit = await stat(join(dir1, ".git")).catch(() => null);
+      if (hasGit) continue;
+      const level2 = await readdir(dir1, { withFileTypes: true }).catch(() => []);
+      for (const sub of level2) {
+        if (!sub.isDirectory() && !sub.isSymbolicLink()) continue;
+        if (sub.name.startsWith(".") || sub.name === "node_modules") continue;
+        addCandidate(join(dir1, sub.name));
+      }
+    }
+  }
+
+  for (const dir of candidates) {
+    const found = await readGitOriginSlug(dir);
+    if (found === target) return dir;
+  }
+  return null;
+}
+
+function formatSpawnError(command, error) {
+  if (error?.code === "ENOENT") {
+    return new Error(`Could not find '${command}' on PATH. Install it or override its path via environment variable.`);
+  }
+  return error;
+}
+
+function execCollect(command, args, { cwd, env, timeout = 120_000, signal } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-16_000);
+    });
+
+    let killTimer;
+    let timedOut = false;
+    const stop = () => {
+      if (killTimer) return;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 5000).unref();
+    };
+    const timeoutTimer = timeout && setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeout).unref();
+    signal?.addEventListener("abort", stop, { once: true });
+
+    child.once("error", (error) => {
+      signal?.removeEventListener("abort", stop);
+      clearTimeout(timeoutTimer);
+      clearTimeout(killTimer);
+      rejectPromise(formatSpawnError(command, error));
+    });
+    child.once("close", (code, exitSignal) => {
+      signal?.removeEventListener("abort", stop);
+      clearTimeout(timeoutTimer);
+      clearTimeout(killTimer);
+      if (signal?.aborted) {
+        rejectPromise(signal.reason ?? new Error("Aborted"));
+        return;
+      }
+      resolvePromise({ code, signal: exitSignal, stdout, stderr, timedOut });
+    });
+  });
+}
+
+function parseLastJsonValue(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const candidate = line.trim();
+      if (!candidate.startsWith("{") && !candidate.startsWith("[")) continue;
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+}
+
+async function findTranscriptFile(projectsDir, localSessionId) {
+  const filename = `${localSessionId}.jsonl`;
+  const dirs = await readdir(projectsDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of dirs) {
+    if (!entry.isDirectory()) continue;
+    const candidate = join(projectsDir, entry.name, filename);
+    const info = await stat(candidate).catch(() => null);
+    if (info?.isFile()) return candidate;
+  }
+  return null;
+}
+
+function stringifyToolResultContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item.text === "string") return item.text;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object") {
+    return JSON.stringify(content);
+  }
+  return "";
+}
+
+function extractToolResultImages(content) {
+  if (!Array.isArray(content)) return [];
+  const images = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object" || item.type !== "image") continue;
+    const source = item.source && typeof item.source === "object" ? item.source : null;
+    if (source && source.type !== "base64") continue;
+    const rawMime = source ? source.media_type : (item.mimeType ?? item.media_type);
+    const data = source ? source.data : item.data;
+    if (typeof rawMime !== "string" || typeof data !== "string" || !data) continue;
+    const mimeType = rawMime.toLowerCase();
+    if (!Object.hasOwn(IMAGE_MIME_EXTENSIONS, mimeType)) continue;
+    if (Math.floor(data.length * 0.75) > MAX_IMAGE_BYTES) continue;
+    images.push({ mimeType, data });
+  }
+  return images;
+}
+
+function truncateText(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  return `${text.slice(0, maxChars)}\n... (${omitted} characters omitted)`;
+}
+
+function isLocalTeleportNoise(text) {
+  if (!text || !text.trim()) return true;
+  if (text.startsWith(teleportContinuePrefix)) return true;
+  if (text.startsWith(compactSummaryPrefix)) return true;
+  if (text.includes(orphanedShellNotice)) return true;
+  if (localCommandPattern.test(text)) return true;
+  return false;
+}
+
+export function parseClaudeTranscript(jsonlText) {
+  const events = [];
+  let branch = null;
+  let model = null;
+  let title = null;
+  let customTitle = null;
+  let lastTimestamp = null;
+  let turnComplete = false;
+  let hasStopMarker = false;
+
+  const lines = jsonlText.split(/\r?\n/);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const raw = lines[lineIndex].trim();
+    if (!raw) continue;
+    let record;
+    try {
+      record = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== "object") continue;
+
+    if (typeof record.customTitle === "string" && record.customTitle.trim()) {
+      customTitle = record.customTitle.trim();
+    }
+    if (typeof record.aiTitle === "string" && record.aiTitle.trim()) {
+      title = record.aiTitle.trim();
+    }
+    if (!branch && typeof record.gitBranch === "string" && record.gitBranch.trim()) {
+      branch = record.gitBranch.trim();
+    }
+    if (record.isSidechain === true || record.isMeta === true || record.isCompactSummary === true) continue;
+
+    if (record.type === "system") {
+      if (STOP_SYSTEM_SUBTYPES.has(record.subtype) && events.length > 0) {
+        turnComplete = true;
+        hasStopMarker = true;
+      }
+      continue;
+    }
+    if (IGNORED_RECORD_TYPES.has(record.type)) continue;
+
+    const timestamp = typeof record.timestamp === "string" ? record.timestamp : null;
+    const recordId = typeof record.uuid === "string" ? record.uuid : `line-${lineIndex}`;
+
+    if (record.type === "user") {
+      const content = record.message?.content;
+      if (typeof content === "string") {
+        if (isLocalTeleportNoise(content)) continue;
+        if (timestamp) lastTimestamp = timestamp;
+        turnComplete = false;
+        hasStopMarker = false;
+        events.push({
+          key: `${recordId}:0:user`,
+          kind: "user",
+          timestamp,
+          text: content.trim(),
+        });
+      } else if (Array.isArray(content)) {
+        const textParts = [];
+        for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
+          const block = content[blockIndex];
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "text" && typeof block.text === "string") {
+            if (!isLocalTeleportNoise(block.text)) textParts.push(block.text);
+          } else if (block.type === "tool_result") {
+            const output = stringifyToolResultContent(block.content);
+            const images = extractToolResultImages(block.content);
+            if (timestamp) lastTimestamp = timestamp;
+            turnComplete = false;
+            hasStopMarker = false;
+            const resultEvent = {
+              key: `${recordId}:${blockIndex}:tool_result`,
+              kind: "tool_result",
+              toolCallId: typeof block.tool_use_id === "string" ? block.tool_use_id : `${recordId}:${blockIndex}`,
+              timestamp,
+              output: truncateText(output.trim(), MAX_TOOL_OUTPUT_CHARS),
+              isError: Boolean(block.is_error),
+            };
+            if (images.length > 0) resultEvent.images = images;
+            events.push(resultEvent);
+          }
+        }
+        const joined = textParts.join("\n").trim();
+        if (joined && !isLocalTeleportNoise(joined)) {
+          if (timestamp) lastTimestamp = timestamp;
+          turnComplete = false;
+          hasStopMarker = false;
+          events.push({
+            key: `${recordId}:text:user`,
+            kind: "user",
+            timestamp,
+            text: joined,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (record.type === "assistant") {
+      const msgModel = typeof record.message?.model === "string" ? record.message.model : null;
+      if (msgModel === "<synthetic>") continue;
+      if (msgModel) model = msgModel;
+
+      const content = record.message?.content;
+      if (typeof content === "string") {
+        if (content.trim()) {
+          if (timestamp) lastTimestamp = timestamp;
+          turnComplete = true;
+          hasStopMarker = false;
+          events.push({
+            key: `${recordId}:0:assistant`,
+            kind: "assistant",
+            timestamp,
+            text: content.trim(),
+            model: msgModel,
+          });
+        }
+      } else if (Array.isArray(content)) {
+        for (let blockIndex = 0; blockIndex < content.length; blockIndex += 1) {
+          const block = content[blockIndex];
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+            if (timestamp) lastTimestamp = timestamp;
+            events.push({
+              key: `${recordId}:${blockIndex}:thought`,
+              kind: "thought",
+              timestamp,
+              text: block.thinking.trim(),
+            });
+          } else if (block.type === "tool_use" && typeof block.name === "string") {
+            if (timestamp) lastTimestamp = timestamp;
+            turnComplete = false;
+            hasStopMarker = false;
+            events.push({
+              key: `${recordId}:${blockIndex}:tool_call`,
+              kind: "tool_call",
+              toolCallId: typeof block.id === "string" ? block.id : `${recordId}:${blockIndex}`,
+              timestamp,
+              name: block.name,
+              input: block.input ?? {},
+            });
+          } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+            if (timestamp) lastTimestamp = timestamp;
+            turnComplete = true;
+            hasStopMarker = false;
+            events.push({
+              key: `${recordId}:${blockIndex}:assistant`,
+              kind: "assistant",
+              timestamp,
+              text: block.text.trim(),
+              model: msgModel,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const firstUser = events.find((event) => event.kind === "user");
+  const derivedTitle = firstUser
+    ? firstUser.text.split(/\r?\n/)[0].trim().slice(0, 80)
+    : null;
+
+  return {
+    title: customTitle ?? title ?? derivedTitle,
+    branch,
+    model,
+    lastTimestamp,
+    turnComplete,
+    hasStopMarker,
+    events,
+  };
+}
+
+export async function resolveRepoForSession(remoteId, { claudeBin = "claude", env = process.env, signal } = {}) {
+  if (!claudeSessionIdPattern.test(remoteId)) {
+    throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
+  }
+  registerSignalCleanup();
+  const probeDir = await mkdtemp(join(tmpdir(), "cloud-acp-probe-"));
+  activeTempDirs.add(probeDir);
+  const repoDir = join(probeDir, "repo");
+  try {
+    await execCollect("git", ["init", "-q", repoDir], { env, signal, timeout: 15_000 });
+    await execCollect("git", ["-C", repoDir, "remote", "add", "origin", "https://github.com/example/cloud-acp-probe.git"], {
+      env,
+      signal,
+      timeout: 15_000,
+    });
+    const result = await execCollect(
+      claudeBin,
+      ["-p", "--teleport", remoteId, "--settings", JSON.stringify({ disableAllHooks: true }), "--output-format", "json", "/cost"],
+      { cwd: repoDir, env, signal, timeout: 45_000 },
+    );
+    const combined = `${result.stdout}\n${result.stderr}`;
+    const match = combined.match(teleportRepoPattern);
+    return match ? match[1].replace(/\.+$/, "").toLowerCase() : null;
+  } finally {
+    activeTempDirs.delete(probeDir);
+    await rm(probeDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function sanitizeSegment(value, fallback) {
+  const cleaned = String(value || "").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 80);
+  return cleaned || fallback;
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rewriteMarkdownImagePaths(text, remoteToLocal) {
+  let updated = text;
+  for (const [remotePath, localPath] of remoteToLocal.entries()) {
+    const pattern = new RegExp(`(!\\[[^\\]]*\\]\\()${escapeRegExp(remotePath)}(\\))`, "g");
+    updated = updated.replace(pattern, `$1${localPath}$2`);
+  }
+  return updated;
+}
+
+// Cloud VM image paths (such as /tmp screenshots) do not exist locally, so write
+// the base64 bytes from teleported tool_result blocks to local files and strip
+// raw base64 blobs from the cached transcript JSON.
+export async function materializeTranscriptImages(transcript, mediaRoot) {
+  if (!mediaRoot || !transcript?.remoteId || !Array.isArray(transcript.events)) return transcript;
+
+  const toolCallsById = new Map();
+  for (const event of transcript.events) {
+    if (event.kind === "tool_call" && event.toolCallId) {
+      toolCallsById.set(event.toolCallId, event);
+    }
+  }
+
+  const safeRemoteId = sanitizeSegment(transcript.remoteId, "session");
+  const remoteToLocal = new Map();
+
+  for (const event of transcript.events) {
+    if (event.kind !== "tool_result" || !Array.isArray(event.images) || event.images.length === 0) continue;
+    const call = toolCallsById.get(event.toolCallId);
+    const remotePath =
+      typeof call?.input?.file_path === "string" ? call.input.file_path
+        : typeof call?.input?.path === "string" ? call.input.path
+          : null;
+    const rawBase = remotePath ? sanitizeSegment(basename(remotePath), "") : "";
+    const stem = rawBase ? rawBase.replace(/\.(?:png|jpe?g|webp|gif)$/i, "") : "image";
+    const safeCallId = sanitizeSegment(event.toolCallId, "tool");
+    const targetDir = join(mediaRoot, safeRemoteId, safeCallId);
+    const materialized = [];
+
+    for (let idx = 0; idx < event.images.length; idx += 1) {
+      const img = event.images[idx];
+      const ext = IMAGE_MIME_EXTENSIONS[img.mimeType] || ".png";
+      const fileName = idx === 0 && rawBase ? `${stem}${ext}` : `${stem}-${idx + 1}${ext}`;
+      const localPath = img.localPath || join(targetDir, fileName);
+
+      if (typeof img.data === "string" && img.data) {
+        const existing = await stat(localPath).catch(() => null);
+        if (!existing?.isFile()) {
+          const buffer = Buffer.from(img.data, "base64");
+          if (buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
+            await mkdir(dirname(localPath), { recursive: true, mode: 0o700 });
+            await writeFile(localPath, buffer, { mode: 0o600 });
+          } else {
+            continue;
+          }
+        }
+      }
+
+      materialized.push({
+        mimeType: img.mimeType,
+        localPath,
+        ...(remotePath ? { remotePath } : {}),
+      });
+    }
+
+    if (materialized.length > 0) {
+      event.images = materialized;
+      const firstLocal = materialized[0].localPath;
+      if (call && firstLocal && toolKindForName(call.name) === "read") {
+        call.localImagePath = firstLocal;
+      }
+      if (remotePath && firstLocal) {
+        remoteToLocal.set(remotePath, firstLocal);
+      }
+    } else {
+      delete event.images;
+    }
+  }
+
+  if (remoteToLocal.size > 0) {
+    for (const event of transcript.events) {
+      if (event.kind === "assistant" && typeof event.text === "string") {
+        event.text = rewriteMarkdownImagePaths(event.text, remoteToLocal);
+      }
+    }
+  }
+
+  return transcript;
+}
+
+export async function fetchClaudeTranscript({
+  remoteId,
+  cwd,
+  claudeBin = "claude",
+  claudeConfigDir,
+  mediaDir,
+  env = process.env,
+  signal,
+} = {}) {
+  if (!claudeSessionIdPattern.test(remoteId)) {
+    throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
+  }
+  if (!cwd) {
+    throw new Error(`Missing local checkout path for ${remoteId}`);
+  }
+
+  const gitCommon = await execCollect("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    env,
+    signal,
+    timeout: 15_000,
+  });
+  if (gitCommon.code !== 0) {
+    throw new Error(`Cannot teleport ${remoteId}: ${cwd} is not a git repository`);
+  }
+  const repoRoot = dirname(gitCommon.stdout.trim());
+  const originResult = await execCollect("git", ["-C", cwd, "remote", "get-url", "origin"], {
+    env,
+    signal,
+    timeout: 15_000,
+  });
+  if (originResult.code !== 0) {
+    throw new Error(`Cannot teleport ${remoteId}: ${cwd} has no GitHub origin remote`);
+  }
+  const originUrl = originResult.stdout.trim();
+
+  registerSignalCleanup();
+  const tempDir = await mkdtemp(join(tmpdir(), "cloud-acp-teleport-"));
+  activeTempDirs.add(tempDir);
+  const cloneDir = join(tempDir, "repo");
+  const configDir = claudeConfigDir || env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const projectsDir = join(configDir, "projects");
+  let tempTranscriptFile = null;
+
+  try {
+    // Teleport checks out the session's branch, so run it inside a disposable shared clone.
+    const cloned = await execCollect("git", ["clone", "-q", "--shared", repoRoot, cloneDir], {
+      env,
+      signal,
+      timeout: 30_000,
+    });
+    if (cloned.code !== 0) {
+      throw new Error(`git clone --shared failed: ${cloned.stderr.trim() || `exit ${cloned.code}`}`);
+    }
+    await execCollect("git", ["-C", cloneDir, "remote", "set-url", "origin", originUrl], {
+      env,
+      signal,
+      timeout: 15_000,
+    });
+
+    // Running /cost inside -p --teleport downloads the transcript without invoking the model.
+    const teleport = await execCollect(
+      claudeBin,
+      ["-p", "--teleport", remoteId, "--settings", JSON.stringify({ disableAllHooks: true }), "--output-format", "json", "/cost"],
+      { cwd: cloneDir, env, signal, timeout: 120_000 },
+    );
+    if (teleport.timedOut) {
+      throw new Error(`Timed out fetching transcript for ${remoteId}`);
+    }
+    const parsedOutput = parseLastJsonValue(teleport.stdout);
+    const lastEntry = Array.isArray(parsedOutput) ? parsedOutput.at(-1) : parsedOutput;
+    const localSessionId = typeof lastEntry?.session_id === "string" ? lastEntry.session_id : null;
+    if (teleport.code !== 0 || !localSessionId) {
+      const detail = (teleport.stderr || teleport.stdout || `exit code ${teleport.code}`).trim().slice(0, 400);
+      const authHint = /login|auth|unauthori[sz]ed|sign in/i.test(detail) ? " Run `claude auth login` and retry." : "";
+      throw new Error(`Claude teleport failed for ${remoteId}: ${detail}${authHint}`);
+    }
+
+    tempTranscriptFile = await findTranscriptFile(projectsDir, localSessionId);
+    if (!tempTranscriptFile) {
+      throw new Error(`Claude teleport did not produce a local transcript for ${remoteId}`);
+    }
+    activeTempFiles.add(tempTranscriptFile);
+
+    const rawJsonl = await readFile(tempTranscriptFile, "utf8");
+    const branchResult = await execCollect("git", ["-C", cloneDir, "branch", "--show-current"], {
+      env,
+      signal,
+      timeout: 10_000,
+    });
+    const checkedOutBranch = branchResult.code === 0 ? branchResult.stdout.trim() : "";
+    const parsed = parseClaudeTranscript(rawJsonl);
+
+    const transcript = {
+      remoteId,
+      repo: parseRepoSlug(originUrl),
+      branch: checkedOutBranch || parsed.branch,
+      model: parsed.model,
+      title: parsed.title,
+      lastTimestamp: parsed.lastTimestamp,
+      turnComplete: parsed.turnComplete,
+      hasStopMarker: parsed.hasStopMarker,
+      fetchedAt: new Date().toISOString(),
+      events: parsed.events,
+    };
+    return mediaDir ? await materializeTranscriptImages(transcript, mediaDir) : transcript;
+  } finally {
+    if (tempTranscriptFile) {
+      activeTempFiles.delete(tempTranscriptFile);
+      await rm(tempTranscriptFile, { force: true }).catch(() => {});
+      await rmdir(dirname(tempTranscriptFile)).catch(() => {});
+    }
+    activeTempDirs.delete(tempDir);
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function toolKindForName(name) {
+  switch (name) {
+    case "Bash":
+    case "Shell":
+      return "execute";
+    case "Read":
+    case "Glob":
+    case "Grep":
+    case "LS":
+      return "read";
+    case "Edit":
+    case "MultiEdit":
+    case "Write":
+    case "NotebookEdit":
+      return "edit";
+    case "WebFetch":
+    case "WebSearch":
+      return "fetch";
+    case "TodoWrite":
+    case "Task":
+    case "Agent":
+      return "think";
+    default:
+      return "other";
+  }
+}
+
+function summarizeToolTitle(name, input) {
+  if (!input || typeof input !== "object") return name;
+  const detail =
+    typeof input.command === "string" ? input.command
+      : typeof input.file_path === "string" ? input.file_path
+        : typeof input.path === "string" ? input.path
+          : typeof input.pattern === "string" ? input.pattern
+            : typeof input.url === "string" ? input.url
+              : typeof input.query === "string" ? input.query
+                : typeof input.description === "string" ? input.description
+                  : null;
+  if (!detail) return name;
+  const oneLine = detail.replace(/\s+/g, " ").trim();
+  const clipped = oneLine.length > 90 ? oneLine.slice(0, 87) + "..." : oneLine;
+  return `${name}: ${clipped}`;
+}
+
+export function formatCompactCloudPrompt(text, { fullPrompt = false } = {}) {
+  const trimmed = text.trim();
+  if (fullPrompt) {
+    return trimmed.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
+  }
+  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length <= MAX_COMPACT_PROMPT_LINES && trimmed.length <= MAX_COMPACT_PROMPT_CHARS) {
+    return lines.map((line) => `> ${line}`).join("\n");
+  }
+  const preview = [];
+  let charCount = 0;
+  for (const line of lines) {
+    if (preview.length >= MAX_COMPACT_PROMPT_LINES || charCount + line.length > MAX_COMPACT_PROMPT_CHARS) {
+      if (preview.length === 0) preview.push(line.slice(0, MAX_COMPACT_PROMPT_CHARS - 3) + "...");
+      break;
+    }
+    preview.push(line);
+    charCount += line.length;
+  }
+  const hiddenLines = Math.max(lines.length - preview.length, 0);
+  const quoted = preview.map((line) => `> ${line}`).join("\n");
+  return hiddenLines > 0
+    ? `${quoted}\n> *... (${hiddenLines} more lines — open the Claude Cloud link for the full brief)*`
+    : quoted;
+}
+
+function rewriteImageToolInput(input, localPath) {
+  const base = input && typeof input === "object" ? { ...input } : {};
+  const remotePath =
+    typeof base.file_path === "string" ? base.file_path
+      : typeof base.path === "string" ? base.path
+        : null;
+  if (remotePath && remotePath !== localPath) {
+    base.remote_file_path = remotePath;
+  }
+  base.file_path = localPath;
+  if (typeof base.path === "string") {
+    base.path = localPath;
+  }
+  return base;
+}
+
+async function loadInlineImageBase64(image) {
+  if (typeof image.data === "string" && image.data) {
+    return Math.floor(image.data.length * 0.75) <= MAX_INLINE_ACP_IMAGE_BYTES ? image.data : null;
+  }
+  if (typeof image.localPath === "string" && image.localPath) {
+    const info = await stat(image.localPath).catch(() => null);
+    if (!info?.isFile() || info.size === 0 || info.size > MAX_INLINE_ACP_IMAGE_BYTES) return null;
+    const buffer = await readFile(image.localPath).catch(() => null);
+    return buffer ? buffer.toString("base64") : null;
+  }
+  return null;
+}
+
+export async function emitTranscriptEvents(
+  events,
+  emitUpdate,
+  { mode = "prompt", suppressUserPrompt, fullPrompt = false, allEvents } = {},
+) {
+  const contextEvents = allEvents ?? events;
+  const toolCallsById = new Map();
+  const toolResultLocalImageById = new Map();
+  for (const event of contextEvents) {
+    if (event.kind === "tool_call" && event.toolCallId) {
+      toolCallsById.set(event.toolCallId, event);
+    } else if (event.kind === "tool_result" && event.toolCallId && Array.isArray(event.images)) {
+      const firstLocal = event.images.find((img) => typeof img.localPath === "string")?.localPath;
+      if (firstLocal) toolResultLocalImageById.set(event.toolCallId, firstLocal);
+    }
+  }
+
+  let suppressed = false;
+  for (const event of events) {
+    if (event.kind === "user") {
+      if (!suppressed && suppressUserPrompt && event.text.trim() === suppressUserPrompt.trim()) {
+        suppressed = true;
+        continue;
+      }
+      if (mode === "load") {
+        await emitUpdate({
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: event.text },
+        });
+      } else {
+        const quoted = formatCompactCloudPrompt(event.text, { fullPrompt });
+        await emitUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `**Cloud task:**\n${quoted}\n\n` },
+        });
+      }
+    } else if (event.kind === "thought") {
+      await emitUpdate({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: event.text },
+      });
+    } else if (event.kind === "tool_call") {
+      const kind = toolKindForName(event.name);
+      const localImagePath =
+        event.localImagePath ?? (kind === "read" ? toolResultLocalImageById.get(event.toolCallId) : undefined);
+      const rawInput = localImagePath ? rewriteImageToolInput(event.input, localImagePath) : event.input;
+      const update = {
+        sessionUpdate: "tool_call",
+        toolCallId: event.toolCallId,
+        title: summarizeToolTitle(event.name, event.input),
+        name: event.name,
+        kind,
+        status: "in_progress",
+        rawInput,
+      };
+      if (localImagePath) {
+        update.locations = [{ path: localImagePath }];
+      }
+      await emitUpdate(update);
+    } else if (event.kind === "tool_result") {
+      const content = [];
+      const rawOutputBlocks = [];
+      if (event.output) {
+        content.push({ type: "content", content: { type: "text", text: event.output } });
+        rawOutputBlocks.push({ type: "text", text: event.output });
+      }
+      const matchedCall = toolCallsById.get(event.toolCallId);
+      const isReadCall = Boolean(matchedCall && toolKindForName(matchedCall.name) === "read");
+      const firstLocalPath = event.images?.find((img) => typeof img.localPath === "string")?.localPath;
+
+      if (Array.isArray(event.images) && event.images.length > 0) {
+        for (const img of event.images) {
+          const base64 = await loadInlineImageBase64(img);
+          if (!base64) continue;
+          const imageBlock = { type: "image", mimeType: img.mimeType, data: base64 };
+          content.push({ type: "content", content: imageBlock });
+          if (!isReadCall) rawOutputBlocks.push(imageBlock);
+        }
+      }
+
+      const update = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: event.toolCallId,
+        status: event.isError ? "failed" : "completed",
+        content,
+      };
+      if (isReadCall && firstLocalPath) {
+        update.locations = [{ path: firstLocalPath }];
+        update.rawInput = rewriteImageToolInput(matchedCall.input, firstLocalPath);
+      }
+      if (!isReadCall && rawOutputBlocks.some((block) => block.type === "image")) {
+        update.rawOutput = rawOutputBlocks;
+      }
+      await emitUpdate(update);
+    } else if (event.kind === "assistant") {
+      await emitUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: event.text + "\n" },
+      });
+    }
+  }
+}
+
+export function formatTranscriptForTerminal(transcript) {
+  const lines = [
+    `Session:  ${transcript.remoteId}`,
+    `Link:     ${claudeLink(transcript.remoteId)}`,
+  ];
+  if (transcript.title) lines.push(`Title:    ${transcript.title}`);
+  if (transcript.repo) lines.push(`Repo:     ${transcript.repo}`);
+  if (transcript.branch) lines.push(`Branch:   ${transcript.branch}`);
+  if (transcript.model) lines.push(`Model:    ${transcript.model}`);
+  lines.push(`Status:   ${transcript.turnComplete ? "idle" : "running"}`);
+  lines.push(`Events:   ${transcript.events.length}`, "");
+
+  for (const event of transcript.events) {
+    if (event.kind === "user") {
+      lines.push(`[user${event.timestamp ? " " + event.timestamp : ""}]`, event.text, "");
+    } else if (event.kind === "tool_call") {
+      lines.push(`[tool] ${summarizeToolTitle(event.name, event.input)}`);
+    } else if (event.kind === "tool_result") {
+      const imageNote = event.images?.length
+        ? event.images.map((img) => `image: ${img.localPath || img.mimeType}`).join(", ")
+        : "";
+      const preview = event.output
+        ? event.output.split(/\r?\n/)[0].slice(0, 120)
+        : (imageNote || "(empty)");
+      lines.push(`[${event.isError ? "tool_error" : "tool_result"}] ${preview}`);
+    } else if (event.kind === "thought") {
+      lines.push(`[thinking] ${event.text.slice(0, 160)}${event.text.length > 160 ? "..." : ""}`);
+    } else if (event.kind === "assistant") {
+      lines.push(`[assistant${event.timestamp ? " " + event.timestamp : ""}]`, event.text, "");
+    }
+  }
+  return lines.join("\n");
+}

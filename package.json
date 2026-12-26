@@ -1,17 +1,41 @@
 {
   "name": "cloud-acp",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
+  "description": "Agent Client Protocol (ACP) adapter for Claude Code Cloud and Codex Cloud sessions in T3 Code, Zed, and other ACP clients",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yosofbadr/cloud-acp.git"
+  },
+  "homepage": "https://github.com/yosofbadr/cloud-acp#readme",
+  "bugs": {
+    "url": "https://github.com/yosofbadr/cloud-acp/issues"
+  },
   "engines": {
     "node": ">=22"
   },
   "bin": {
     "cloud-acp": "./src/cli.mjs"
   },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "claude-code",
+    "claude-cloud",
+    "codex",
+    "codex-cloud",
+    "t3-code",
+    "zed"
+  ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs"
+    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs && node --check src/claude-transcript.mjs && node --check src/t3-sync.mjs && node --check src/github-watch.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.1"

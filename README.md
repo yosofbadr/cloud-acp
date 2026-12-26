@@ -1,36 +1,138 @@
 # Cloud ACP
 
-Run Codex Cloud or Claude Code in the cloud from an Agent Client Protocol client such as T3 Code. Each T3 thread maps to a provider session. The provider keeps the remote session, and this adapter keeps its ID so follow-ups survive a local restart.
+Run **Claude Code Cloud** (`claude.ai/code`) and **Codex Cloud** sessions directly inside any [Agent Client Protocol (ACP)](https://agentclientprotocol.com) client — including **T3 Code**, **Zed**, and ACP-compatible Neovim or JetBrains plugins.
 
-## Install and connect to T3 Code
+Start cloud tasks, stream tool calls and replies back into your local thread, attach to existing or CI-triggered `claude.ai/code/session_...` links, and send follow-up prompts without switching back to the browser.
 
-Install Node.js 22 or later. In this checkout, run `npm ci`. Sign in through the vendor CLI on the machine that runs the T3 Code server.
+## Why
 
-1. In T3 Code, open **Settings → Providers → Add provider → Show more → Local ACP command**.
-2. Use the absolute path to `node` as the executable. Use the absolute path to this checkout's `src/cli.mjs` as the first argument.
-3. Add `codex` or `claude` as the second argument. Name the provider **Codex Cloud** or **Claude Cloud**. To use both, add one provider for each.
-4. Choose your project and the cloud provider in a new T3 thread. The first prompt creates the cloud session. Later prompts reuse it.
+Cloud coding sessions keep running when your laptop sleeps and offload heavy test suites to vendor VMs, but they normally live in a separate web tab with no visibility in your local editor or control plane. `cloud-acp` bridges the official vendor CLIs (`claude` and `codex`) over standard ACP stdio so cloud sessions show up as regular threads in your app.
 
-Use the provider card's **List sessions** to reopen an existing adapter session for a project. The list comes from this adapter's local records. It excludes sessions started on the vendor's website or through another tool.
+## Requirements
 
-### Codex Cloud
+- **Node.js 22+** on macOS or Linux (Windows works under WSL)
+- **Claude Cloud**: [Claude Code CLI](https://code.claude.com) signed in with `claude auth login` and GitHub connected
+- **Codex Cloud**: Codex CLI build with `codex exec --cloud` signed in with `codex login`
+- Optional: `t3` CLI (for `cloud-acp open`, `sync`, and `watch-github`) and `gh` CLI (for `watch-github`)
 
-Use a Codex CLI build that supports `codex exec --cloud` and sign in with `codex login` using ChatGPT. The flag was added in [OpenAI's cloud exec change](https://github.com/openai/codex/pull/65586). Codex 0.173.0 predates it.
+## Quick start
 
-Set `CLOUD_ACP_CODEX_BIN` in the T3 provider's environment if you installed a separate Codex binary. Set `CLOUD_ACP_CODEX_ENV` to select a saved cloud environment. With no override, the CLI can infer the cloud project from a GitHub origin. Responses appear in T3 as Codex completes each message. Codex exec stops with an error if a turn requires approval or user input.
+```sh
+# Install globally (or run from a local checkout with `npm ci`)
+npm install -g cloud-acp
 
-### Claude Cloud
+# Check prerequisites and print client config snippets
+cloud-acp setup
+```
 
-On macOS, install Claude Code and sign in with `claude auth login`. Set `CLOUD_ACP_CLAUDE_BIN` in the T3 provider's environment if its executable is outside the server's PATH. If Claude asks you to trust a workspace, open Claude Code in that checkout and review its trust prompt before retrying in T3.
+### T3 Code
 
-T3 displays the cloud session link and confirms queued follow-ups. Open the link for the live transcript, approvals, and diffs. Claude can bundle and upload the local Git repository when it cannot clone through GitHub. See the [Claude Cloud CLI documentation](https://code.claude.com/docs/en/claude-code-on-the-web#send-local-repositories-without-github).
+1. Open **Settings → Providers → Add provider → Show more → Local ACP command**.
+2. Set:
+   - **Executable**: `cloud-acp` (or `npx`, or absolute path to `node`)
+   - **Arguments**: `claude` (or `-y`, `cloud-acp`, `claude` with `npx`; or `/path/to/cloud-acp/src/cli.mjs`, `claude` with `node`)
+   - **Name**: `Claude Cloud`
+3. Repeat with `codex` as the final argument if you also want **Codex Cloud**.
 
-## Scope
+> If T3 Code runs as a background service with a minimal `PATH`, add `CLOUD_ACP_CLAUDE_BIN` (for example `/Users/user/.local/bin/claude`) in the provider's environment variables.
 
-The adapter handles text prompts and keeps a local record of each launched session under `~/.cloud-acp`. Set `CLOUD_ACP_STATE_DIR` to use a different directory. The record contains session IDs, the workspace path, and the last activity time. The vendor CLIs manage authentication.
+### Zed
 
-Cloud environments and their approval rules belong to the vendor. This version has no remote terminal, file sync, or automatic branch checkout. Cancel stops the local request and sends an interrupt to Codex. A submitted Claude task can keep running on the vendor's site after cancel.
+Add to `~/.config/zed/settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Claude Cloud": {
+      "command": "npx",
+      "args": ["-y", "cloud-acp", "claude"]
+    }
+  }
+}
+```
+
+### Other ACP clients
+
+Any ACP v1 client (such as `codecompanion.nvim`, `avante.nvim`, or `agentic.nvim`) can spawn `cloud-acp claude` or `cloud-acp codex` over stdio.
+
+## Using Claude Cloud threads
+
+- **Start a new cloud session**: open a new thread using **Claude Cloud** and send your prompt. `cloud-acp` starts the cloud session, prints its `claude.ai/code` link, and streams tool calls, thinking, and assistant updates until the turn settles.
+- **Attach or watch an existing session**: paste a `https://claude.ai/code/session_...` URL (or `watch <url>`) as the first prompt of a **Claude Cloud** thread. `cloud-acp` fetches its transcript inside a disposable `--shared` git clone (never touching your working tree or spending model tokens) and keeps polling if the cloud session is still running.
+- **Send follow-ups**: reply normally in the thread to queue a follow-up via `claude -p --cloud <session_id>` and stream the reply back into the same turn. Clicking **Stop** stops local polling without terminating the cloud VM.
+- **Manual refresh**: send `/sync` for a one-shot delta fetch or `/watch [minutes]` to resume polling.
+- **Import history**: ACP clients that support `session/list` and `session/load` (such as T3 Code's **List sessions → Import**) can browse registered sessions and replay full transcripts.
+- **Screenshots and images**: images returned by `Read` or tool calls on the cloud VM are decoded from the transcript into `~/.cloud-acp/claude/media/` and rewritten to local paths so T3 Code and other ACP clients render them inline instead of showing broken remote `/tmp/...` links.
+
+## Triggered & CI sessions
+
+### Open any cloud session from a script or skill
+
+```sh
+cloud-acp open https://claude.ai/code/session_01ExampleDemo1234567890 --title "Cloud: fix-tests"
+```
+
+This resolves the session's repository to your local checkout, registers it, and opens a live watching thread in T3 Code via `t3 thread start` (or refreshes it if already open).
+
+### Watch GitHub Actions / CI cloud sessions
+
+If your CI workflows or routines emit `https://claude.ai/code/session_...` URLs in commit statuses, check runs, workflow logs, or failure issues:
+
+```sh
+# Open failed CI cloud sessions from a workflow in T3 Code
+cloud-acp watch-github example/my-app --workflow suites.yml --failures-only --issues
+
+# Keep watching every 60 seconds
+cloud-acp watch-github example/my-app --workflow suites.yml --failures-only --watch 60
+
+# Register sessions for non-T3 ACP clients without calling `t3`
+cloud-acp watch-github example/my-app --register-only
+```
+
+### Inspect or register from the terminal
+
+```sh
+cloud-acp fetch https://claude.ai/code/session_01ExampleDemo1234567890
+cloud-acp register https://claude.ai/code/session_01ExampleDemo1234567890 --title "Nightly check"
+cloud-acp list
+cloud-acp sync --dry-run
+```
+
+## How it works and honest limits
+
+| Capability | Claude Cloud | Codex Cloud |
+| --- | --- | --- |
+| Start new session from ACP client | Yes (`claude --cloud` in PTY) | Yes (`codex exec --cloud --json`) |
+| Stream tool calls & replies into thread | Polling every ~20s via `claude -p --teleport ... '/cost'` in a disposable `--shared` clone | Streaming JSON events from `codex exec` |
+| Attach to existing `claude.ai/code` URL | Yes (`attach <url>` / `watch <url>`) | Adapter-started sessions only |
+| Follow-up messages | Yes (`claude -p --cloud <id>`) + auto-poll reply | Yes (`codex exec --cloud resume`) |
+| `session/list` and `session/load` | Yes (full transcript replay) | Yes |
+| Interactive approval prompts in ACP | Not exposed by CLI — click the `claude.ai/code` link in the thread | CLI exits on approval required |
+| Auto-list web/mobile sessions without URLs | Waiting on upstream CLI support ([claude-code#102922](https://github.com/anthropics/claude-code/issues/102922)) | Not exposed by CLI |
+
+Temporary `--shared` clones and temporary `~/.claude/projects` transcript files created during `--teleport` fetches are deleted immediately after reading (and on `SIGINT`/`SIGTERM`), so your local repo and transcript history stay clean.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CLOUD_ACP_STATE_DIR` | `~/.cloud-acp` | Local session records and cached transcripts |
+| `CLOUD_ACP_WORKSPACE_ROOTS` | `cwd`, `~/.t3/projects`, `~/Projects`, `~/Code`, `~/dev`, `~/src`, `~/workspace`, `~/repos` | Colon-separated folders scanned when mapping `owner/repo` slugs to local checkouts |
+| `CLOUD_ACP_POLL_MS` | `20000` | Poll interval (ms) while watching a Claude Cloud turn |
+| `CLOUD_ACP_WATCH_MINUTES` | `30` | Max watch duration per turn before pausing |
+| `CLOUD_ACP_WAIT_REPLY` | `1` | Set to `0` to return immediately after queuing follow-ups instead of polling |
+| `CLOUD_ACP_FULL_PROMPT` | `0` | Set to `1` to display long initial cloud briefs verbatim instead of compacting to 4 lines |
+| `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `t3` / `gh` | Override CLI binary paths |
+| `CLOUD_ACP_T3_PROVIDER` | auto-detected | Override the T3 Code provider instance ID |
 
 ## Development
 
-Run `npm run check` and `npm test`. The tests drive the actual ACP command with controlled CLI responses for restart and resume, cloud errors, cancellation, and Claude's terminal launch.
+```sh
+npm ci
+npm run check
+npm test
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
