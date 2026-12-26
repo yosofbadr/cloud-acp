@@ -21,7 +21,9 @@ if (args[0] === "exec") {
   send({ type: "thread.started", thread_id: codexId });
   send({ type: "item.completed", item: { type: "agent_message", text: (resumed ? "Resumed: " : "Started: ") + input } });
   if (input === "Wait for cancellation") {
+    const keepalive = setInterval(() => {}, 60_000);
     await once(process, "SIGINT");
+    clearInterval(keepalive);
   } else if (input === "Fail after creating a thread") {
     send({ type: "turn.failed", error: { message: "Test provider failure" } });
     process.exitCode = 1;
