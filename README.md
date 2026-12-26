@@ -27,7 +27,7 @@ For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/
 ## How to use it
 
 - **Start a cloud session:** pick **Claude Cloud** in T3 Code's model picker, choose an Anthropic model (`Opus`, `Sonnet` or `Haiku`) and effort level, and send your task.
-- **Follow an existing link:** paste any `https://claude.ai/code/session_...` URL (or `watch <url>`) into a **Claude Cloud** thread to stream its tools, images and replies.
+- **Follow or discover cloud sessions:** paste any `https://claude.ai/code/session_...` URL into a thread, or run `cloud-acp list --cloud` / `cloud-acp sync --discover` to pull in active sessions started on your phone or browser.
 - **Answer approvals in your thread:** with hooks installed, permission prompts from the cloud VM pop up as normal Allow/Deny cards in T3 Code instead of sitting unseen on `claude.ai/code`.
 - **Open CI runs:** run `cloud-acp watch-github owner/repo --failures-only` to open failed CI cloud sessions straight in T3 Code. See [all commands](docs/cli.md).
 
@@ -35,9 +35,9 @@ For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/
 
 - Everything runs through the official `claude` and `codex` CLIs using your existing login. Nothing touches private APIs or extracts credentials.
 - Committed hook files (`.claude/hooks/cloud-acp-hook.mjs`) contain no secrets or URLs and do nothing locally.
-- If your computer sleeps or the relay is offline, permission prompts fall back to `claude.ai/code` automatically instead of hanging.
+- If your computer sleeps or the relay is offline, permission prompts fall back to `claude.ai/code` automatically and transcripts catch up when you return.
 - Screenshots Claude reads on the cloud VM are decoded into `~/.cloud-acp/claude/media/` so they render inline instead of showing broken remote `/tmp` paths.
-- Auto-listing sessions started from your phone or browser without a link still waits on upstream CLI support ([claude-code#102922](https://github.com/anthropics/claude-code/issues/102922)).
+- Live listing and sub-second transcript sync use `claude`'s built-in `stream-json` control protocol with automatic fallback to `--teleport` if the CLI changes.
 
 ## Develop
 

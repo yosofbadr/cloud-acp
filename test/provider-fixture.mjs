@@ -15,9 +15,17 @@ if (args[0] === "auth" && args[1] === "login") {
   console.log("fixture codex login ok");
 } else if (args[0] === "exec") {
   const resumed = args.includes("resume");
+  if (process.env.CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS === "1") {
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    console.log(JSON.stringify({ type: "thread.started", thread_id: codexId }));
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: `ARGS:${JSON.stringify(args)} INPUT:${input}` } }));
+    console.log(JSON.stringify({ type: "turn.completed", usage: {} }));
+    process.exit(0);
+  }
   assert.deepEqual(args, resumed
     ? ["exec", "--cloud", "--json", "resume", "--", codexId, "-"]
-    : ["exec", "--cloud", "--json", "--cloud-env", "env_fixture", "--", "-"]);
+    : ["exec", "--cloud", "--json", "--env", "env_fixture", "--", "-"]);
 
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
@@ -38,8 +46,11 @@ if (args[0] === "auth" && args[1] === "login") {
   assert.equal(process.stdout.isTTY, true);
   if (args[1] === "Task:\nUntrusted workspace") {
     console.log("Quick\x1b[8Gsafety\x1b[15Gcheck: Is this a project you created or one you trust?");
+  } else if (process.env.CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS === "1") {
+    console.log("CLAUDE_ARGS:" + JSON.stringify(args));
+    console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");
   } else {
-    assert.deepEqual(args, ["--cloud", "Task:\nFirst Claude prompt"]);
+    assert.deepEqual(args, ["--cloud", "Task:\nFirst Claude prompt", "-n", "First Claude prompt"]);
     console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");
   }
 } else if (args.includes("--teleport")) {
@@ -112,6 +123,114 @@ if (args[0] === "auth" && args[1] === "login") {
     ].join("\n");
     await writeFile(join(projectDir, `${localId}.jsonl`), fixtureLines + "\n", "utf8");
     console.log(JSON.stringify({ is_error: false, session_id: localId }));
+  }
+} else if (args.includes("--input-format") && args.includes("stream-json")) {
+  if (process.env.CLOUD_ACP_FIXTURE_CLOUD_RPC !== "1") {
+    process.exitCode = 1;
+  } else {
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    const respond = (id, subtype, payload) => {
+      console.log(JSON.stringify({
+        type: "control_response",
+        response: subtype === "success"
+          ? { request_id: id, subtype: "success", response: payload }
+          : { request_id: id, subtype: "error", error: payload },
+      }));
+    };
+    const defaultSessions = [
+      {
+        id: "session_CloudActive1",
+        title: "Fix mobile layout",
+        status: "requires_action",
+        lifecycle_status: "active",
+        worker_status: "requires_action",
+        environment_kind: "anthropic_cloud",
+        repository: { owner: "example", name: "demo-repo" },
+        branch: "claude/mobile-fix",
+        current_branch: "claude/mobile-fix-v2",
+        model: "claude-opus-5-6",
+        effort_level: "high",
+        updated_at: "2026-12-26T20:00:00.000Z",
+        last_event_at: "2026-12-26T20:01:00.000Z",
+      },
+      {
+        id: "session_LocalBridge1",
+        title: "Local remote-control",
+        status: "idle",
+        lifecycle_status: "active",
+        worker_status: "idle",
+        environment_kind: "bridge",
+        repository: { owner: "example", name: "demo-repo" },
+        branch: "main",
+        updated_at: "2026-12-26T19:00:00.000Z",
+      },
+      {
+        id: "session_Archived1",
+        title: "Old archived task",
+        status: "archived",
+        lifecycle_status: "archived",
+        worker_status: "idle",
+        environment_kind: "anthropic_cloud",
+        repository: { owner: "example", name: "demo-repo" },
+        branch: "main",
+        updated_at: "2026-12-20T10:00:00.000Z",
+      },
+    ];
+    for await (const chunk of process.stdin) {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const reqId = msg.request_id;
+        const req = msg.request || {};
+        if (req.subtype === "initialize") {
+          respond(reqId, "success", { ok: true });
+        } else if (req.subtype === "list_cloud_sessions") {
+          const all = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
+            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS)
+            : defaultSessions;
+          if (!req.cursor && all.length > 2) {
+            respond(reqId, "success", { status: "ok", sessions: all.slice(0, 2), next_cursor: "page2" });
+          } else if (req.cursor === "page2") {
+            respond(reqId, "success", { status: "ok", sessions: all.slice(2), next_cursor: null });
+          } else {
+            respond(reqId, "success", { status: "ok", sessions: all, next_cursor: null });
+          }
+        } else if (req.subtype === "get_cloud_session") {
+          const all = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
+            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS)
+            : defaultSessions;
+          const found = all.find((s) => s.id === req.session_id) || all[0];
+          respond(reqId, "success", {
+            status: "ok",
+            title: found.title,
+            branch: found.branch,
+            environment_kind: found.environment_kind,
+            session: found,
+          });
+        } else if (req.subtype === "get_cloud_session_transcript") {
+          const entries = process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES
+            ? JSON.parse(process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES)
+            : [
+                { type: "user", uuid: "ru1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-rpc-1", message: { role: "user", content: "Fix mobile layout" } },
+                { type: "assistant", uuid: "ra1", timestamp: "2026-12-26T20:00:10.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Updated layout and pushed." }] } },
+              ];
+          if (!req.cursor && entries.length > 1) {
+            respond(reqId, "success", { status: "ok", entries: entries.slice(0, 1), next_cursor: "tpage2" });
+          } else if (req.cursor === "tpage2") {
+            respond(reqId, "success", { status: "ok", entries: entries.slice(1), next_cursor: null });
+          } else {
+            respond(reqId, "success", { status: "ok", entries, next_cursor: null });
+          }
+        } else {
+          respond(reqId, "error", `Unknown subtype: ${req.subtype}`);
+        }
+      }
+    }
   }
 } else {
   assert.deepEqual(args, ["-p", "--cloud", claudeId, "--output-format", "json"]);

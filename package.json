@@ -1,6 +1,6 @@
 {
   "name": "cloud-acp",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Agent Client Protocol (ACP) adapter for Claude Code Cloud and Codex Cloud sessions in T3 Code, Zed, and other ACP clients",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs && node --check src/claude-transcript.mjs && node --check src/t3-sync.mjs && node --check src/github-watch.mjs && node --check src/relay.mjs && node --check src/hooks.mjs && node --check src/setup.mjs"
+    "check": "node --check src/cli.mjs && node --check src/providers.mjs && node --check src/sessions.mjs && node --check src/claude-cloud-client.mjs && node --check src/claude-transcript.mjs && node --check src/t3-sync.mjs && node --check src/github-watch.mjs && node --check src/relay.mjs && node --check src/hooks.mjs && node --check src/setup.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.1"

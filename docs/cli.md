@@ -27,8 +27,8 @@ cloud-acp open <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <t
 cloud-acp watch-github [owner/repo] [--workflow <file>] [--failures-only] [--issues] [--watch [seconds]] [--register-only]
 cloud-acp fetch <url|session_id> [--cwd <path>] [--json]
 cloud-acp register <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <title>]
-cloud-acp list [--cwd <path>] [--json]
-cloud-acp sync [--watch [seconds]] [--dry-run]
+cloud-acp list [--cloud] [--all] [--include-bridge] [--cwd <path>] [--json]
+cloud-acp sync [--discover] [--all] [--watch [seconds]] [--dry-run]
 cloud-acp t3-provider
 ```
 
@@ -49,6 +49,13 @@ cloud-acp t3-provider
 | `CLOUD_ACP_CLAUDE_MODEL` | `opus` | Default Anthropic model for new Claude Cloud sessions |
 | `CLOUD_ACP_CLAUDE_EFFORT` | `high` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `CLOUD_ACP_CLAUDE_MODELS` | `opus,sonnet,haiku` | Optional comma-separated `id=Label` entries for the ACP model picker |
+| `CLOUD_ACP_CLAUDE_ENV` / `CLOUD_ACP_CLAUDE_ENVS` | unset | Default self-hosted/cloud environment ID (`ccpool_...`) or comma-separated `id=Label` list exposed in the ACP environment picker (`--environment`) |
+| `CLOUD_ACP_DISABLE_SESSION_NAME` | `0` | Set to `1` to skip passing `-n <title>` when starting new Claude Cloud sessions |
+| `CLOUD_ACP_DISABLE_CLOUD_RPC` | `0` | Set to `1` to bypass `claude`'s built-in `stream-json` cloud control requests and use `--teleport` only |
+| `CLOUD_ACP_CODEX_MODEL` / `CLOUD_ACP_CODEX_MODELS` | `default` | Optional default or comma-separated `id=Label` models for Codex Cloud (`--model`) |
+| `CLOUD_ACP_CODEX_EFFORT` | `default` | Optional reasoning effort for Codex Cloud (`low`, `medium`, `high`, `xhigh`) |
+| `CLOUD_ACP_CODEX_ENV` / `CLOUD_ACP_CODEX_ENVS` | unset | Saved Codex Cloud environment ID or comma-separated `id=Label` list (`--env`) |
+| `CLOUD_ACP_CODEX_ENV_FLAG` | `--env` | Override the Codex CLI environment flag (set `--cloud-env` for older Codex builds) |
 | `CLOUD_ACP_POLL_MS` | `20000` | Fallback `--teleport` poll interval (ms) when hooks are inactive |
 | `CLOUD_ACP_HOOK_POLL_MS` | `60000` | Background `--teleport` poll interval (ms) while live hooks are active |
 | `CLOUD_ACP_WATCH_MINUTES` | `30` | Maximum watch duration per turn before pausing |

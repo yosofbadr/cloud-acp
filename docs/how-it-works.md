@@ -6,19 +6,21 @@
 
 | Capability | Claude Cloud | Codex Cloud |
 | --- | --- | --- |
-| Start new session from ACP client | Yes (`claude --cloud` in PTY) | Yes (`codex exec --cloud --json`) |
-| Model & effort picker in ACP | Yes (`opus`, `sonnet`, `haiku` + `low`–`max`) | CLI defaults |
-| Stream tool calls & replies | `<1s` via hook relay, with `--teleport` fallback every ~20s | Streaming JSON events from `codex exec` |
-| Native Allow/Deny approval cards | Yes via `PermissionRequest` hook -> ACP `session/request_permission` | CLI exits on approval required |
-| Inline screenshots & images | Decoded from teleported `tool_result` blocks to `~/.cloud-acp/claude/media/` | N/A |
-| Attach to existing session URL | Yes (`attach <url>` / `watch <url>`) | Adapter-started sessions only |
+| Start new session from ACP client | Yes (`claude --cloud -n <title>` in PTY) | Yes (`codex exec --cloud --json`) |
+| Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, optional `--environment`) | Optional models, `low`–`xhigh` effort, optional `--env` |
+| Stream tool calls & replies | `<1s` via hook relay, `~0.6s` via cloud RPC, with `--teleport` fallback | Streaming JSON events from `codex exec` |
+| Native Allow/Deny approval cards | Yes via `PermissionRequest` hook -> ACP `session/request_permission` (plus `requires_action` alerts without hooks) | CLI exits on approval required |
+| Inline screenshots & images | Decoded from `tool_result` blocks to `~/.cloud-acp/claude/media/` | N/A |
+| Attach to existing session | Yes (`attach <url>` / `watch <url>`) | Yes (`attach <thread_id>`) |
 | Follow-up messages | Yes (`claude -p --cloud <id>`) + live/polled reply | Yes (`codex exec --cloud resume`) |
-| `session/list` and `session/load` | Yes (full transcript replay) | Yes |
-| Auto-list web/mobile sessions without URLs | Waiting on upstream CLI ([claude-code#102922](https://github.com/anthropics/claude-code/issues/102922)) | Not exposed by CLI |
+| `session/list` and `session/load` | Yes (merges active cloud sessions + catches up after sleep) | Yes |
+| Auto-list web/mobile sessions without URLs | Yes (`list --cloud`, `sync --discover`, and ACP `session/list` via `claude` control RPC) | Not exposed by CLI |
 
-## Transcript syncing without touching your working tree
+## Fast cloud RPC with `--teleport` fallback
 
-When fetching transcripts for Claude Cloud, `cloud-acp` runs:
+By default, `cloud-acp` talks to your signed-in `claude` binary over `claude -p --input-format stream-json --output-format stream-json --verbose` using its built-in control requests (`list_cloud_sessions`, `get_cloud_session`, `get_cloud_session_transcript`). Credentials never leave `claude`, no model tokens are spent, and no temporary git clone is needed (~0.5s to list sessions, ~0.6s to fetch a transcript).
+
+Because those control requests are internal to Claude Code, `cloud-acp` decodes every response strictly and automatically falls back to a disposable `git clone --shared` + `--teleport` if they ever change or fail (or when `CLOUD_ACP_DISABLE_CLOUD_RPC=1`):
 
 ```sh
 claude -p --teleport <session_id> --settings '{"disableAllHooks":true}' --output-format json '/cost'

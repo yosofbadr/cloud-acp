@@ -28,8 +28,9 @@ function formatListTitle(session) {
   const base = session.title || (session.cwd && session.remoteId
     ? `${basename(session.cwd)} / ${session.remoteId.slice(-8)}`
     : session.remoteId || session.sessionId);
-  if (session.status && /^(running|awaiting input)$/i.test(session.status) && !base.startsWith("[")) {
-    return `[${session.status}] ${base}`;
+  if (session.status && /^(running|awaiting input|requires_action)$/i.test(session.status) && !base.startsWith("[")) {
+    const badge = session.status.toLowerCase() === "requires_action" ? "needs approval" : session.status;
+    return `[${badge}] ${base}`;
   }
   return base;
 }

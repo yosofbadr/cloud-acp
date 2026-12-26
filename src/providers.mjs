@@ -116,13 +116,163 @@ function sleep(ms, signal) {
   });
 }
 
+const CODEX_EFFORT_LEVELS = [
+  { value: "default", name: "Default", description: "Use Codex Cloud's default reasoning effort" },
+  { value: "low", name: "Low", description: "Fastest responses with light reasoning" },
+  { value: "medium", name: "Medium", description: "Balanced reasoning effort" },
+  { value: "high", name: "High", description: "Deep reasoning for complex tasks" },
+  { value: "xhigh", name: "Extra High", description: "Extended deep reasoning for difficult tasks" },
+];
+const VALID_CODEX_EFFORTS = new Set(CODEX_EFFORT_LEVELS.map((level) => level.value));
+
+function parseNamedEnvOptions(rawList, singleDefault, description) {
+  const entries = (rawList || "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [id, ...nameParts] = entry.split("=");
+      const cleanId = id.trim();
+      const name = nameParts.join("=").trim() || cleanId;
+      return cleanId ? { id: cleanId, name, description } : null;
+    })
+    .filter(Boolean);
+  const seen = new Set(entries.map((item) => item.id));
+  const configured = singleDefault?.trim();
+  if (configured && configured !== "default" && !seen.has(configured)) {
+    return [{ id: configured, name: configured, description }, ...entries];
+  }
+  return entries;
+}
+
+export function codexModelOptions(env = process.env) {
+  const custom = parseNamedEnvOptions(
+    env.CLOUD_ACP_CODEX_MODELS,
+    env.CLOUD_ACP_CODEX_MODEL,
+    "Configured model for Codex Cloud",
+  );
+  return [
+    { id: "default", name: "Default (Codex Cloud)", description: "Use the default model configured in Codex Cloud" },
+    ...custom.filter((item) => item.id !== "default"),
+  ];
+}
+
+export function codexEnvironmentOptions(env = process.env) {
+  return parseNamedEnvOptions(
+    env.CLOUD_ACP_CODEX_ENVS,
+    env.CLOUD_ACP_CODEX_ENV,
+    "Saved Codex Cloud environment (--env)",
+  );
+}
+
+export function buildCodexSessionConfig(session, env = process.env) {
+  const models = codexModelOptions(env);
+  const defaultModel = env.CLOUD_ACP_CODEX_MODEL?.trim() || "default";
+  const currentModel = session?.selectedModel || defaultModel;
+  const defaultEffort = VALID_CODEX_EFFORTS.has(env.CLOUD_ACP_CODEX_EFFORT || "")
+    ? env.CLOUD_ACP_CODEX_EFFORT
+    : "default";
+  const currentEffort = VALID_CODEX_EFFORTS.has(session?.selectedEffort || "")
+    ? session.selectedEffort
+    : defaultEffort;
+
+  const configOptions = [
+    {
+      id: "model",
+      name: "Model",
+      description: "Model passed to Codex Cloud (--model)",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: models.map((m) => ({ value: m.id, name: m.name, description: m.description })),
+    },
+    {
+      id: "thought_level",
+      name: "Effort",
+      description: "Reasoning effort passed to Codex Cloud (--effort)",
+      category: "thought_level",
+      type: "select",
+      currentValue: currentEffort,
+      options: CODEX_EFFORT_LEVELS,
+    },
+  ];
+
+  const environments = codexEnvironmentOptions(env);
+  if (environments.length > 0) {
+    const defaultEnv = env.CLOUD_ACP_CODEX_ENV?.trim() || environments[0].id;
+    const currentEnv = session?.selectedEnvironment || defaultEnv;
+    configOptions.push({
+      id: "environment",
+      name: "Environment",
+      description: "Saved Codex Cloud environment (--env)",
+      type: "select",
+      currentValue: currentEnv,
+      options: [
+        { value: "default", name: "Default", description: "Use Codex Cloud's default environment" },
+        ...environments.map((e) => ({ value: e.id, name: e.name, description: e.description })),
+      ],
+    });
+  }
+
+  return { configOptions };
+}
+
+export function applyCodexConfigOption(session, configId, value, env = process.env) {
+  if (configId === "model") {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty model value");
+    const clean = value.trim();
+    if (clean === "default") delete session.selectedModel;
+    else session.selectedModel = clean;
+    return buildCodexSessionConfig(session, env);
+  }
+  if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
+    if (typeof value !== "string" || !VALID_CODEX_EFFORTS.has(value.trim())) {
+      throw new Error(`Unsupported Codex Cloud effort level: ${value}`);
+    }
+    const clean = value.trim();
+    if (clean === "default") delete session.selectedEffort;
+    else session.selectedEffort = clean;
+    return buildCodexSessionConfig(session, env);
+  }
+  if (configId === "environment") {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty environment value");
+    const clean = value.trim();
+    if (clean === "default") delete session.selectedEnvironment;
+    else session.selectedEnvironment = clean;
+    return buildCodexSessionConfig(session, env);
+  }
+  throw new Error(`Unknown Codex Cloud config option: ${configId}`);
+}
+
+const codexAttachCommandPattern = /^\/?(?:attach|watch|resume)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{8,128})$/i;
+
 async function codex(turn, env) {
   const binary = env.CLOUD_ACP_CODEX_BIN || "codex";
+  const trimmed = turn.prompt.trim();
+
+  if (!turn.remoteId) {
+    const attachMatch = trimmed.match(codexAttachCommandPattern);
+    if (attachMatch) {
+      const remoteId = attachMatch[1];
+      await turn.remember(remoteId);
+      turn.remoteId = remoteId;
+      await turn.emit(`Attached to Codex Cloud thread \`${remoteId}\`. Send your next message to continue it.`);
+      return;
+    }
+  }
+
+  const launchModel = turn.session?.selectedModel || env.CLOUD_ACP_CODEX_MODEL || "";
+  const launchEffort = turn.session?.selectedEffort || env.CLOUD_ACP_CODEX_EFFORT || "";
+  const launchEnv = turn.session?.selectedEnvironment || env.CLOUD_ACP_CODEX_ENV || "";
+  const envFlag = env.CLOUD_ACP_CODEX_ENV_FLAG || "--env";
+
   const args = ["exec", "--cloud", "--json"];
+  if (launchModel && launchModel !== "default") args.push("--model", launchModel);
+  if (launchEffort && launchEffort !== "default") args.push("--effort", launchEffort);
   if (turn.remoteId) {
     args.push("resume", "--", turn.remoteId, "-");
   } else {
-    if (env.CLOUD_ACP_CODEX_ENV) args.push("--cloud-env", env.CLOUD_ACP_CODEX_ENV);
+    if (launchEnv && launchEnv !== "default") args.push(envFlag, launchEnv);
     args.push("--", "-");
   }
 
@@ -198,6 +348,14 @@ export function claudeModelOptions(env = process.env) {
   return models;
 }
 
+export function claudeEnvironmentOptions(env = process.env) {
+  return parseNamedEnvOptions(
+    env.CLOUD_ACP_CLAUDE_ENVS,
+    env.CLOUD_ACP_CLAUDE_ENV,
+    "Claude Cloud environment (--environment)",
+  );
+}
+
 export function buildClaudeSessionConfig(session, env = process.env) {
   const models = claudeModelOptions(env);
   const defaultModel = (env.CLOUD_ACP_CLAUDE_MODEL && env.CLOUD_ACP_CLAUDE_MODEL !== "default")
@@ -213,32 +371,49 @@ export function buildClaudeSessionConfig(session, env = process.env) {
     ? session.selectedEffort
     : defaultEffort;
 
-  return {
-    configOptions: [
-      {
-        id: "model",
-        name: "Model",
-        description: "Anthropic model used for Claude Cloud sessions",
-        category: "model",
-        type: "select",
-        currentValue: currentModel,
-        options: models.map((m) => ({
-          value: m.id,
-          name: m.name,
-          description: m.description,
-        })),
-      },
-      {
-        id: "thought_level",
-        name: "Effort",
-        description: "Reasoning effort passed to Claude Cloud (--effort)",
-        category: "thought_level",
-        type: "select",
-        currentValue: currentEffort,
-        options: CLAUDE_EFFORT_LEVELS,
-      },
-    ],
-  };
+  const configOptions = [
+    {
+      id: "model",
+      name: "Model",
+      description: "Anthropic model used for Claude Cloud sessions",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: models.map((m) => ({
+        value: m.id,
+        name: m.name,
+        description: m.description,
+      })),
+    },
+    {
+      id: "thought_level",
+      name: "Effort",
+      description: "Reasoning effort passed to Claude Cloud (--effort)",
+      category: "thought_level",
+      type: "select",
+      currentValue: currentEffort,
+      options: CLAUDE_EFFORT_LEVELS,
+    },
+  ];
+
+  const environments = claudeEnvironmentOptions(env);
+  if (environments.length > 0) {
+    const defaultEnv = env.CLOUD_ACP_CLAUDE_ENV?.trim() || "default";
+    const currentEnv = session?.selectedEnvironment || defaultEnv;
+    configOptions.push({
+      id: "environment",
+      name: "Environment",
+      description: "Claude Cloud environment (--environment)",
+      type: "select",
+      currentValue: currentEnv,
+      options: [
+        { value: "default", name: "Default (Account default)", description: "Use your default Claude Cloud environment" },
+        ...environments.map((e) => ({ value: e.id, name: e.name, description: e.description })),
+      ],
+    });
+  }
+
+  return { configOptions };
 }
 
 export function applyClaudeConfigOption(session, configId, value, env = process.env) {
@@ -263,6 +438,15 @@ export function applyClaudeConfigOption(session, configId, value, env = process.
       throw new Error(`Unsupported Claude Cloud effort level: ${value}`);
     }
     session.selectedEffort = value.trim();
+    return buildClaudeSessionConfig(session, env);
+  }
+  if (configId === "environment") {
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error("Expected a non-empty environment value");
+    }
+    const clean = value.trim();
+    if (clean === "default") delete session.selectedEnvironment;
+    else session.selectedEnvironment = clean;
     return buildClaudeSessionConfig(session, env);
   }
   throw new Error(`Unknown Claude Cloud config option: ${configId}`);
@@ -453,6 +637,7 @@ async function watchClaudeUntilDone(turn, env, {
   let stopHookEvent = null;
   let activeSleep = null;
   let activePermissionCount = 0;
+  let notifiedRequiresAction = false;
 
   const relay = await openRelaySubscription(turn, env, {
     onEvent: async (event) => {
@@ -596,6 +781,17 @@ async function watchClaudeUntilDone(turn, env, {
           });
         }
 
+        if (transcript.requiresAction && activePermissionCount === 0) {
+          if (!notifiedRequiresAction) {
+            notifiedRequiresAction = true;
+            await turn.emit(
+              `\n*Claude Cloud is waiting for approval or input — open ${claudeLink(turn.remoteId)} to respond.*\n\n`,
+            );
+          }
+        } else if (!transcript.requiresAction) {
+          notifiedRequiresAction = false;
+        }
+
         const hasEnoughEvents = sawNewEvent && (transcript.events.length > 0 || stoppedBeforePoll);
         const readyToFinish = hasEnoughEvents && (transcript.turnComplete || stoppedBeforePoll) && activePermissionCount === 0;
 
@@ -646,11 +842,53 @@ function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-function launchCloudPtyCommand(binary, prompt, { model, effort } = {}) {
+export function sessionNameFromPrompt(prompt) {
+  const firstLine = String(prompt || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*`\s-]+/, "").replace(/\s+/g, " ").trim())
+    .find(Boolean) || "";
+  if (!firstLine) return null;
+  return firstLine.length > 60 ? firstLine.slice(0, 57).trimEnd() + "..." : firstLine;
+}
+
+function extractPullRequestUrl(transcript) {
+  if (!Array.isArray(transcript?.events)) return null;
+  const pattern = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/;
+  for (let i = transcript.events.length - 1; i >= 0; i -= 1) {
+    const event = transcript.events[i];
+    if (event.kind !== "assistant" && event.kind !== "tool_result") continue;
+    const text = event.kind === "assistant" ? event.text : event.output;
+    const match = typeof text === "string" ? text.match(pattern) : null;
+    if (match) return match[0];
+  }
+  return null;
+}
+
+export async function checkLocalGitCloudNotice(cwd) {
+  if (!(await isGitRepoWithOrigin(cwd).catch(() => false))) return null;
+  const [statusOut, aheadOut] = await Promise.all([
+    execFile("git", ["-C", cwd, "status", "--porcelain", "--untracked-files=no"], { timeout: 3_000 })
+      .then((r) => r.stdout.trim())
+      .catch(() => ""),
+    execFile("git", ["-C", cwd, "rev-list", "--count", "@{u}..HEAD"], { timeout: 3_000 })
+      .then((r) => Number(r.stdout.trim()) || 0)
+      .catch(() => 0),
+  ]);
+  const dirtyCount = statusOut ? statusOut.split(/\r?\n/).filter(Boolean).length : 0;
+  if (dirtyCount === 0 && aheadOut === 0) return null;
+  const parts = [];
+  if (dirtyCount > 0) parts.push(`${dirtyCount} uncommitted tracked file${dirtyCount === 1 ? "" : "s"}`);
+  if (aheadOut > 0) parts.push(`${aheadOut} unpushed commit${aheadOut === 1 ? "" : "s"}`);
+  return `*Note: Claude Cloud clones the pushed remote branch; ${parts.join(" and ")} in this checkout will not be in the VM.*`;
+}
+
+function launchCloudPtyCommand(binary, prompt, { model, effort, environment, name } = {}) {
   const taskArg = "Task:\n" + prompt;
   const extra = [];
   if (model && model !== "default") extra.push("--model", model);
   if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort);
+  if (environment && environment !== "default") extra.push("--environment", environment);
+  if (name) extra.push("-n", name);
   if (process.platform === "darwin") {
     return { command: "/usr/bin/script", args: ["-q", "/dev/null", binary, "--cloud", taskArg, ...extra] };
   }
@@ -811,12 +1049,23 @@ async function claude(turn, env) {
   }
 
   const isolated = await prepareIsolatedCloudWorktree(turn.cwd, turn.prompt, env);
+  if (!isolated) {
+    const gitNotice = await checkLocalGitCloudNotice(turn.cwd);
+    if (gitNotice) await turn.emit(gitNotice + "\n\n");
+  }
   const launchPrompt = isolated
     ? `${turn.prompt}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
     : turn.prompt;
   const launchModel = turn.session.selectedModel || env.CLOUD_ACP_CLAUDE_MODEL || undefined;
   const launchEffort = turn.session.selectedEffort || env.CLOUD_ACP_CLAUDE_EFFORT || undefined;
-  const pty = launchCloudPtyCommand(binary, launchPrompt, { model: launchModel, effort: launchEffort });
+  const launchEnv = turn.session.selectedEnvironment || env.CLOUD_ACP_CLAUDE_ENV || undefined;
+  const launchName = env.CLOUD_ACP_DISABLE_SESSION_NAME === "1" ? undefined : sessionNameFromPrompt(turn.prompt);
+  const pty = launchCloudPtyCommand(binary, launchPrompt, {
+    model: launchModel,
+    effort: launchEffort,
+    environment: launchEnv,
+    name: launchName,
+  });
   const launchTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
   let sessionId;
   let output = "";
@@ -843,6 +1092,7 @@ async function claude(turn, env) {
           if (isolated) metaParts.push(`Branch: \`${isolated.branch}\``);
           if (launchModel && launchModel !== "default") metaParts.push(`Model: \`${launchModel}\``);
           if (launchEffort) metaParts.push(`Effort: \`${launchEffort}\``);
+          if (launchEnv && launchEnv !== "default") metaParts.push(`Environment: \`${launchEnv}\``);
           const metaNote = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
           await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + metaNote);
         }
@@ -862,11 +1112,22 @@ async function claude(turn, env) {
       resetCursor: true,
       suppressUserPrompt: "Task:\n" + launchPrompt,
     });
-    if (outcome?.settled && isolated) {
-      await turn.emit(
-        `\n---\nCloud session finished on \`${isolated.branch}\` (base \`${isolated.baseRef}\`). ` +
-        `Review with \`git fetch origin ${isolated.branch} && git diff origin/${isolated.baseRef}...origin/${isolated.branch}\` · ${claudeLink(sessionId)}\n`,
-      );
+    if (outcome?.settled) {
+      const finalBranch = outcome.transcript?.branch || turn.session.branch || isolated?.branch;
+      const prUrl = extractPullRequestUrl(outcome.transcript);
+      if (isolated && finalBranch) {
+        const prPart = prUrl ? ` · PR: ${prUrl}` : "";
+        await turn.emit(
+          `\n---\nCloud session finished on \`${finalBranch}\` (base \`${isolated.baseRef}\`). ` +
+          `Review with \`git fetch origin ${finalBranch} && git diff origin/${isolated.baseRef}...origin/${finalBranch}\`${prPart} · ${claudeLink(sessionId)}\n`,
+        );
+      } else if (finalBranch || prUrl) {
+        const summaryParts = [];
+        if (finalBranch) summaryParts.push(`Branch: \`${finalBranch}\``);
+        if (prUrl) summaryParts.push(`PR: ${prUrl}`);
+        summaryParts.push(claudeLink(sessionId));
+        await turn.emit(`\n---\nCloud session finished · ${summaryParts.join(" · ")}\n`);
+      }
     }
   }
 }
@@ -919,10 +1180,21 @@ async function loadClaudeSession({ session, sessions, emitUpdate, env, signal })
     mode: "load",
     allEvents: transcript.events,
   });
+  if (transcript.requiresAction) {
+    await emitUpdate({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: `\n*Claude Cloud is waiting for approval or input — open ${claudeLink(session.remoteId)} to respond.*\n`,
+      },
+    });
+  }
   session.syncedEventCount = transcript.events.length;
   session.syncedEventKeys = transcript.events.map((event) => event.key).slice(-MAX_TRACKED_EVENT_KEYS);
   session.lastSyncedAt = transcript.fetchedAt;
   if (transcript.branch) session.branch = transcript.branch;
+  if (transcript.requiresAction) session.status = "requires_action";
+  else if (transcript.status) session.status = transcript.status;
   if (!session.title && transcript.title) session.title = transcript.title;
   await sessions.save(session);
 }

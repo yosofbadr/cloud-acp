@@ -3,6 +3,7 @@ import { rmSync, rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { getCloudSession, getCloudSessionTranscript } from "./claude-cloud-client.mjs";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
 const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+|(?:^|[\s/]))((?:session|cse)_[A-Za-z0-9]+)\b/;
@@ -358,7 +359,7 @@ function isLocalTeleportNoise(text) {
   return false;
 }
 
-export function parseClaudeTranscript(jsonlText) {
+export function parseClaudeTranscriptRecords(records) {
   const events = [];
   let branch = null;
   let model = null;
@@ -369,16 +370,8 @@ export function parseClaudeTranscript(jsonlText) {
   let turnComplete = false;
   let hasStopMarker = false;
 
-  const lines = jsonlText.split(/\r?\n/);
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    const raw = lines[lineIndex].trim();
-    if (!raw) continue;
-    let record;
-    try {
-      record = JSON.parse(raw);
-    } catch {
-      continue;
-    }
+  for (let lineIndex = 0; lineIndex < records.length; lineIndex += 1) {
+    const record = records[lineIndex];
     if (!record || typeof record !== "object") continue;
 
     if (typeof record.customTitle === "string" && record.customTitle.trim()) {
@@ -543,9 +536,37 @@ export function parseClaudeTranscript(jsonlText) {
   };
 }
 
-export async function resolveRepoForSession(remoteId, { claudeBin = "claude", env = process.env, signal } = {}) {
+export function parseClaudeTranscript(jsonlText) {
+  const records = [];
+  for (const rawLine of String(jsonlText || "").split(/\r?\n/)) {
+    const raw = rawLine.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") records.push(parsed);
+    } catch {
+      continue;
+    }
+  }
+  return parseClaudeTranscriptRecords(records);
+}
+
+export async function resolveRepoForSession(remoteId, {
+  claudeBin = "claude",
+  claudeConfigDir,
+  env = process.env,
+  signal,
+} = {}) {
   if (!claudeSessionIdPattern.test(remoteId)) {
     throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
+  }
+  if (env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
+    try {
+      const detail = await getCloudSession(remoteId, { claudeBin, claudeConfigDir, env, signal });
+      if (detail?.repo) return detail.repo;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
   }
   registerSignalCleanup();
   const probeDir = await mkdtemp(join(tmpdir(), "cloud-acp-probe-"));
@@ -682,6 +703,52 @@ export async function fetchClaudeTranscript({
   if (!claudeSessionIdPattern.test(remoteId)) {
     throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
   }
+
+  // Prefer Claude Code's built-in stream-json cloud control requests (~0.6s, no temp clone),
+  // falling back automatically to disposable --teleport if the internal RPC changes or fails.
+  if (env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
+    try {
+      const { session: rpcSession, entries } = await getCloudSessionTranscript(remoteId, {
+        claudeBin,
+        claudeConfigDir,
+        env,
+        signal,
+      });
+      const parsed = parseClaudeTranscriptRecords(entries);
+      const localOriginRepo = cwd ? await readGitOriginSlug(cwd).catch(() => null) : null;
+      const rpcStatus = rpcSession?.status ?? null;
+      const rpcWorkerStatus = rpcSession?.workerStatus ?? null;
+      const requiresAction = Boolean(rpcSession?.requiresAction);
+      const rpcRunning = rpcStatus === "running" || rpcWorkerStatus === "running";
+      const rpcIdle = (rpcStatus === "idle" || rpcWorkerStatus === "idle") && !requiresAction && !rpcRunning;
+      const turnComplete = requiresAction || rpcRunning
+        ? false
+        : (rpcIdle && parsed.events.length > 0 ? true : parsed.turnComplete);
+
+      const transcript = {
+        remoteId,
+        repo: rpcSession?.repo ?? localOriginRepo ?? null,
+        branch: rpcSession?.branch || parsed.branch,
+        model: rpcSession?.model || parsed.model,
+        title: rpcSession?.title || parsed.title,
+        status: rpcStatus,
+        workerStatus: rpcWorkerStatus,
+        requiresAction,
+        vmSessionId: parsed.vmSessionId,
+        lastTimestamp: parsed.lastTimestamp || rpcSession?.lastEventAt || rpcSession?.updatedAt || null,
+        turnComplete,
+        hasStopMarker: parsed.hasStopMarker || (rpcIdle && parsed.events.length > 0),
+        source: "cloud_rpc",
+        fetchedAt: new Date().toISOString(),
+        events: parsed.events,
+      };
+      return mediaDir ? await materializeTranscriptImages(transcript, mediaDir) : transcript;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (!cwd) throw error;
+    }
+  }
+
   if (!cwd) {
     throw new Error(`Missing local checkout path for ${remoteId}`);
   }

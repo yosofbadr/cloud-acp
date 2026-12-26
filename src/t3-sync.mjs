@@ -3,13 +3,15 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
+  claudeLink,
   defaultWorkspaceRoots,
   findLocalRepoBySlug,
   readGitOriginSlug,
   resolveRepoForSession,
 } from "./claude-transcript.mjs";
+import { listCloudSessions } from "./claude-cloud-client.mjs";
 
-const activeStatusPattern = /\b(?:running|unread|awaiting|pending|in_progress)\b/i;
+const activeStatusPattern = /\b(?:running|unread|awaiting|pending|in_progress|requires_action)\b/i;
 
 function runCommand(command, args, { env, signal, timeout = 120_000 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -115,7 +117,7 @@ export async function openSessionInT3({
   sessions,
   session,
   providerId,
-  model = "default",
+  model,
   t3Bin = "t3",
   claudeBin = "claude",
   watch = true,
@@ -125,6 +127,7 @@ export async function openSessionInT3({
   env = process.env,
   signal,
 } = {}) {
+  const resolvedModel = model || env.CLOUD_ACP_CLAUDE_MODEL || "opus";
   const targetProvider = providerId || (await detectT3ClaudeCloudProvider(env));
   if (!targetProvider && !dryRun) {
     throw new Error(
@@ -197,7 +200,7 @@ export async function openSessionInT3({
   const args = [
     "thread", "start",
     "--provider", targetProvider || "<provider-id>",
-    "--model", model,
+    "--model", resolvedModel,
     "--title", title,
     "--json",
     session.cwd,
@@ -226,10 +229,81 @@ export async function openSessionInT3({
   return { remoteId: session.remoteId, cwd: session.cwd, title, threadId, action: "created" };
 }
 
+export async function discoverCloudSessions({
+  sessions,
+  claudeBin = "claude",
+  claudeConfigDir,
+  searchRoots = defaultWorkspaceRoots(),
+  includeArchived = false,
+  includeBridge = false,
+  cwdFilter,
+  upsert = true,
+  timeoutMs = 20_000,
+  env = process.env,
+  signal,
+} = {}) {
+  const cloudSessions = await listCloudSessions({
+    claudeBin,
+    claudeConfigDir,
+    env,
+    signal,
+    timeoutMs,
+    includeArchived,
+    includeBridge,
+  });
+
+  const normalizedFilter = cwdFilter ? resolve(cwdFilter) : null;
+  const filterSlug = normalizedFilter ? await readGitOriginSlug(normalizedFilter).catch(() => null) : null;
+  const existing = sessions ? await sessions.all() : [];
+  const extraPaths = existing.map((item) => item.cwd).filter(Boolean);
+  const repoToCwd = new Map();
+  if (normalizedFilter && filterSlug) repoToCwd.set(filterSlug, normalizedFilter);
+
+  const discovered = [];
+  const matched = [];
+  const unmatched = [];
+
+  for (const remote of cloudSessions) {
+    if (filterSlug && remote.repo && remote.repo !== filterSlug) continue;
+    let cwd = null;
+    if (remote.repo) {
+      if (repoToCwd.has(remote.repo)) {
+        cwd = repoToCwd.get(remote.repo);
+      } else {
+        cwd = await findLocalRepoBySlug(remote.repo, { searchRoots, extraPaths });
+        repoToCwd.set(remote.repo, cwd);
+      }
+    }
+    if (normalizedFilter && (!cwd || resolve(cwd) !== normalizedFilter)) continue;
+
+    const item = { ...remote, cwd };
+    discovered.push(item);
+    if (cwd) {
+      matched.push(item);
+      if (upsert && sessions) {
+        await sessions.upsertRemote("claude", {
+          remoteId: remote.remoteId,
+          cwd,
+          repo: remote.repo ?? undefined,
+          branch: remote.branch ?? undefined,
+          title: remote.title || undefined,
+          status: remote.requiresAction ? "requires_action" : remote.status,
+          updatedAt: remote.updatedAt ?? undefined,
+          url: remote.url || claudeLink(remote.remoteId),
+        });
+      }
+    } else {
+      unmatched.push(item);
+    }
+  }
+
+  return { cloudSessions, discovered, matched, unmatched };
+}
+
 export async function syncSessionsToT3({
   sessions,
   providerId,
-  model = "default",
+  model,
   t3Bin = "t3",
   claudeBin = "claude",
   cwdFilter,
@@ -239,6 +313,7 @@ export async function syncSessionsToT3({
   env = process.env,
   signal,
 } = {}) {
+  const resolvedModel = model || env.CLOUD_ACP_CLAUDE_MODEL || "opus";
   const targetProvider = providerId || (await detectT3ClaudeCloudProvider(env));
   if (!targetProvider && !dryRun) {
     throw new Error(
@@ -292,7 +367,7 @@ export async function syncSessionsToT3({
       sessions,
       session,
       providerId: targetProvider,
-      model,
+      model: resolvedModel,
       t3Bin,
       claudeBin,
       watch: Boolean(session.status && activeStatusPattern.test(session.status)),

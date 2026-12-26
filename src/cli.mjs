@@ -18,11 +18,14 @@ import {
   readGitOriginSlug,
   resolveRepoForSession,
 } from "./claude-transcript.mjs";
+import { listCloudSessions } from "./claude-cloud-client.mjs";
 import { syncGithubCloudSessions } from "./github-watch.mjs";
 import { installHooksInRepo } from "./hooks.mjs";
 import {
   applyClaudeConfigOption,
+  applyCodexConfigOption,
   buildClaudeSessionConfig,
+  buildCodexSessionConfig,
   loaders,
   providers,
 } from "./providers.mjs";
@@ -46,13 +49,14 @@ import {
 } from "./setup.mjs";
 import {
   detectT3ClaudeCloudProvider,
+  discoverCloudSessions,
   openSessionInT3,
   resolveSessionWorkspace,
   syncSessionsToT3,
 } from "./t3-sync.mjs";
 
 const execFile = promisify(execFileCallback);
-const version = "0.4.1";
+const version = "0.5.0";
 const usage = `Usage:
   cloud-acp <codex|claude> [--login]               Run as an ACP agent over stdio (or run interactive CLI login)
   cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
@@ -63,8 +67,8 @@ const usage = `Usage:
   cloud-acp watch-github [owner/repo] [options]    Open CI/issue cloud sessions from GitHub in T3 Code
   cloud-acp fetch <url|session_id> [options]       Fetch and display a Claude Cloud transcript
   cloud-acp register <url|session_id> [options]    Register an existing Claude Cloud session
-  cloud-acp list [--cwd <path>] [--json]           List registered Claude Cloud sessions
-  cloud-acp sync [options]                         Create/refresh T3 Code threads for cloud sessions
+  cloud-acp list [--cloud] [--all] [options]       List registered or live Claude Cloud sessions
+  cloud-acp sync [--discover] [options]            Discover and create/refresh T3 Code threads for cloud sessions
   cloud-acp t3-provider                            Print the configured T3 Code Claude Cloud provider ID`;
 
 const stateRoot = () => process.env.CLOUD_ACP_STATE_DIR || join(homedir(), ".cloud-acp");
@@ -102,6 +106,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-t3",
   "no-skills",
   "codex",
+  "cloud",
+  "discover",
+  "all",
+  "include-bridge",
 ]);
 
 function parseFlags(argv) {
@@ -340,7 +348,7 @@ async function runOpen(argv) {
     sessions,
     session,
     providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-    model: typeof flags.model === "string" ? flags.model : "default",
+    model: typeof flags.model === "string" ? flags.model : undefined,
     t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
     claudeBin: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
     watch: !flags["no-watch"],
@@ -371,7 +379,7 @@ async function runWatchGithub(argv) {
       limit: flags.limit ? Number(flags.limit) : 5,
       openInT3: !flags["register-only"],
       providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-      model: typeof flags.model === "string" ? flags.model : "default",
+      model: typeof flags.model === "string" ? flags.model : undefined,
       dryRun: Boolean(flags["dry-run"]),
       ghBin: process.env.CLOUD_ACP_GH_BIN || "gh",
       t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
@@ -424,29 +432,35 @@ async function runFetch(argv) {
     cwd = resolved.cwd;
     repo = resolved.repo ?? repo;
   }
-  if (!cwd) {
-    console.error(
-      repo
-        ? `Session ${remoteId} belongs to ${repo}, but no local checkout was found. Pass --cwd <path>.`
-        : `Could not resolve a local checkout for ${remoteId}. Pass --cwd <path>.`,
-    );
-    process.exitCode = 1;
-    return;
-  }
 
-  const transcript = await fetchClaudeTranscript({
-    remoteId,
-    cwd,
-    claudeBin,
-    claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
-    mediaDir: sessions.mediaDirectory,
-  });
+  let transcript;
+  try {
+    transcript = await fetchClaudeTranscript({
+      remoteId,
+      cwd: cwd ?? undefined,
+      claudeBin,
+      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+      mediaDir: sessions.mediaDirectory,
+    });
+  } catch (error) {
+    if (!cwd) {
+      console.error(
+        repo
+          ? `Session ${remoteId} belongs to ${repo}, but no local checkout was found. Pass --cwd <path>.`
+          : `Could not fetch ${remoteId} without a local checkout (${error.message}). Pass --cwd <path>.`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
   await sessions.saveTranscript(remoteId, transcript);
   await sessions.upsertRemote("claude", {
     remoteId,
-    cwd,
+    cwd: cwd ?? undefined,
     repo: transcript.repo ?? repo ?? undefined,
     branch: transcript.branch ?? undefined,
+    status: transcript.requiresAction ? "requires_action" : (transcript.status ?? undefined),
     title: existing?.title || transcript.title || undefined,
     url: claudeLink(remoteId),
   });
@@ -462,6 +476,33 @@ async function runList(argv) {
   const { flags } = parseFlags(argv);
   const sessions = new Sessions(join(stateRoot(), "claude"));
   const cwdFilter = flags.cwd ? resolve(flags.cwd) : null;
+
+  if (flags.cloud) {
+    const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
+    const filterSlug = cwdFilter ? await readGitOriginSlug(cwdFilter).catch(() => null) : null;
+    const allCloud = await listCloudSessions({
+      claudeBin,
+      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+      includeArchived: Boolean(flags.all),
+      includeBridge: Boolean(flags["include-bridge"]),
+    });
+    const items = filterSlug ? allCloud.filter((item) => item.repo === filterSlug) : allCloud;
+    if (flags.json) {
+      console.log(JSON.stringify({ sessions: items }, null, 2));
+      return;
+    }
+    if (items.length === 0) {
+      console.log(flags.all ? "No Claude Cloud sessions found." : "No active Claude Cloud sessions found (pass --all to include archived).");
+      return;
+    }
+    for (const item of items) {
+      const badge = item.requiresAction ? "requires_action" : item.status;
+      const meta = [item.repo || "no-repo", item.branch || null, item.model || null].filter(Boolean).join(", ");
+      console.log(`${item.remoteId}  [${badge}] ${item.title || "(untitled)"}  (${meta})  ${item.url}`);
+    }
+    return;
+  }
+
   const items = (await sessions.all()).filter(
     (session) => session.remoteId && (!cwdFilter || (session.cwd && resolve(session.cwd) === cwdFilter)),
   );
@@ -471,7 +512,7 @@ async function runList(argv) {
     return;
   }
   if (items.length === 0) {
-    console.log("No registered Claude Cloud sessions.");
+    console.log("No registered Claude Cloud sessions. Pass --cloud to query your Claude Cloud account directly.");
     return;
   }
   for (const session of items) {
@@ -485,26 +526,57 @@ async function runList(argv) {
 async function runSync(argv) {
   const { flags } = parseFlags(argv);
   const sessions = new Sessions(join(stateRoot(), "claude"));
+  const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const runOnce = async () => {
+    let discovery = null;
+    if (flags.discover) {
+      discovery = await discoverCloudSessions({
+        sessions,
+        claudeBin,
+        claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+        searchRoots: defaultWorkspaceRoots(),
+        includeArchived: Boolean(flags.all),
+        includeBridge: Boolean(flags["include-bridge"]),
+        cwdFilter: typeof flags.cwd === "string" ? flags.cwd : undefined,
+        upsert: !flags["dry-run"],
+      });
+    }
     const results = await syncSessionsToT3({
       sessions,
       providerId: typeof flags.provider === "string" ? flags.provider : undefined,
-      model: typeof flags.model === "string" ? flags.model : "default",
+      model: typeof flags.model === "string" ? flags.model : undefined,
       t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
-      claudeBin: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
+      claudeBin,
       cwdFilter: typeof flags.cwd === "string" ? flags.cwd : undefined,
       force: Boolean(flags.force),
       dryRun: Boolean(flags["dry-run"]),
       searchRoots: defaultWorkspaceRoots(),
     });
+    if (flags["dry-run"] && discovery?.matched?.length) {
+      const seen = new Set(results.map((item) => item.remoteId));
+      for (const remote of discovery.matched) {
+        if (seen.has(remote.remoteId)) continue;
+        results.push({
+          remoteId: remote.remoteId,
+          cwd: remote.cwd,
+          title: remote.title,
+          action: "would_discover",
+        });
+      }
+    }
     if (flags.json) {
-      console.log(JSON.stringify({ results }, null, 2));
-    } else if (results.length === 0) {
-      console.log("No registered Claude Cloud sessions to sync.");
+      console.log(JSON.stringify(discovery ? { discovered: discovery.matched.length, unmatched: discovery.unmatched.length, results } : { results }, null, 2));
     } else {
-      for (const item of results) {
-        const extra = item.threadId ? ` (${item.threadId})` : item.reason ? ` (${item.reason})` : item.error ? ` (${item.error})` : "";
-        console.log(`${item.action.padEnd(12)} ${item.remoteId}  ${item.title || ""}${extra}`);
+      if (discovery) {
+        console.log(`Discovered ${discovery.matched.length} active Claude Cloud session(s) matching local repos (${discovery.unmatched.length} without a local checkout).`);
+      }
+      if (results.length === 0) {
+        console.log("No registered Claude Cloud sessions to sync.");
+      } else {
+        for (const item of results) {
+          const extra = item.threadId ? ` (${item.threadId})` : item.reason ? ` (${item.reason})` : item.error ? ` (${item.error})` : "";
+          console.log(`${item.action.padEnd(12)} ${item.remoteId}  ${item.title || ""}${extra}`);
+        }
       }
     }
   };
@@ -743,11 +815,24 @@ async function serve(provider) {
       const session = await sessions.create(validateWorkspace(params));
       return {
         sessionId: session.sessionId,
-        ...(provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {}),
+        ...(provider === "claude"
+          ? buildClaudeSessionConfig(session, process.env)
+          : buildCodexSessionConfig(session, process.env)),
       };
     })
     .onRequest("session/list", async ({ params }) => {
       const cwd = params.cwd ? validateWorkspace(params) : undefined;
+      if (provider === "claude" && process.env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
+        await discoverCloudSessions({
+          sessions,
+          claudeBin: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
+          claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+          searchRoots: defaultWorkspaceRoots(),
+          cwdFilter: cwd,
+          includeArchived: false,
+          timeoutMs: 5_000,
+        }).catch(() => {});
+      }
       return { sessions: await sessions.list(cwd) };
     })
     .onRequest("session/load", async ({ params, client }) => {
@@ -764,21 +849,24 @@ async function serve(provider) {
         emitUpdate,
         env: process.env,
       });
-      return provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {};
+      return provider === "claude"
+        ? buildClaudeSessionConfig(session, process.env)
+        : buildCodexSessionConfig(session, process.env);
     })
     .onRequest("session/resume", async ({ params }) => {
       const cwd = validateWorkspace(params);
       const session = await getSession(params.sessionId);
       if (cwd !== session.cwd) throw acp.RequestError.invalidParams(undefined, "Session belongs to a different workspace");
-      return provider === "claude" ? buildClaudeSessionConfig(session, process.env) : {};
+      return provider === "claude"
+        ? buildClaudeSessionConfig(session, process.env)
+        : buildCodexSessionConfig(session, process.env);
     })
     .onRequest("session/set_config_option", async ({ params }) => {
-      if (provider !== "claude") {
-        throw acp.RequestError.invalidParams(undefined, "This provider does not expose session config options");
-      }
       const session = await getSession(params.sessionId);
       try {
-        const updated = applyClaudeConfigOption(session, params.configId, params.value, process.env);
+        const updated = provider === "claude"
+          ? applyClaudeConfigOption(session, params.configId, params.value, process.env)
+          : applyCodexConfigOption(session, params.configId, params.value, process.env);
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
