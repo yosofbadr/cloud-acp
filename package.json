@@ -21,6 +21,7 @@
   "files": [
     "src/",
     "skills/",
+    "docs/",
     "README.md",
     "LICENSE"
   ],

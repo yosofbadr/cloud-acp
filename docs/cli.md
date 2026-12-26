@@ -1,0 +1,57 @@
+# CLI and configuration
+
+## Commands
+
+```sh
+# Run as an ACP agent over stdio (used by T3 Code, Zed, Neovim, etc.)
+cloud-acp claude
+cloud-acp codex
+
+# Automated setup and diagnostics
+cloud-acp setup [--install] [--codex] [--force] [--dry-run] [--no-funnel] [--no-service] [--no-t3] [--no-skills]
+cloud-acp doctor [--cwd <path>] [--json]
+
+# Hook and approval relay daemon
+cloud-acp relay [--port <n>] [--host 127.0.0.1] [--print-config]
+cloud-acp relay install|uninstall|status
+
+# Install secret-free Claude Cloud hooks into a repository
+cloud-acp init-hooks [repo_path]
+
+# Open, inspect, or watch existing and CI-triggered Claude Cloud sessions
+cloud-acp open <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <title>] [--dry-run]
+cloud-acp watch-github [owner/repo] [--workflow <file>] [--failures-only] [--issues] [--watch [seconds]] [--register-only]
+cloud-acp fetch <url|session_id> [--cwd <path>] [--json]
+cloud-acp register <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <title>]
+cloud-acp list [--cwd <path>] [--json]
+cloud-acp sync [--watch [seconds]] [--dry-run]
+cloud-acp t3-provider
+```
+
+## In-thread commands (Claude Cloud)
+
+- `watch <url|session_id>` or `attach <url|session_id>` — attach to an existing cloud session as the first message of a thread and stream it until idle.
+- `/sync` (or `/refresh`) — run a one-shot transcript delta fetch.
+- `/watch [minutes]` — resume watching an active cloud session.
+- Any other reply — sends a follow-up via `claude -p --cloud <session_id>` and streams the reply back into the same turn. Clicking **Stop** stops local watching without terminating the cloud VM.
+
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CLOUD_ACP_STATE_DIR` | `~/.cloud-acp` | Local session records, cached transcripts, materialized images, and relay secret |
+| `CLOUD_ACP_WORKSPACE_ROOTS` | `cwd`, `~/.t3/projects`, `~/Projects`, `~/Code`, `~/dev`, `~/src`, `~/workspace`, `~/repos` | Colon-separated folders scanned when mapping `owner/repo` slugs to local checkouts |
+| `CLOUD_ACP_AUTO_BRANCH` | `0` (`1` via `setup --install`) | Start each new Claude Cloud session on its own isolated `claude/acp-<slug>-<hex>` branch for safe parallel runs |
+| `CLOUD_ACP_CLAUDE_MODEL` | `opus` | Default Anthropic model for new Claude Cloud sessions |
+| `CLOUD_ACP_CLAUDE_EFFORT` | `high` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `CLOUD_ACP_CLAUDE_MODELS` | `opus,sonnet,haiku` | Optional comma-separated `id=Label` entries for the ACP model picker |
+| `CLOUD_ACP_POLL_MS` | `20000` | Fallback `--teleport` poll interval (ms) when hooks are inactive |
+| `CLOUD_ACP_HOOK_POLL_MS` | `60000` | Background `--teleport` poll interval (ms) while live hooks are active |
+| `CLOUD_ACP_WATCH_MINUTES` | `30` | Maximum watch duration per turn before pausing |
+| `CLOUD_ACP_WAIT_REPLY` | `1` | Set to `0` to return immediately after queuing follow-ups |
+| `CLOUD_ACP_FULL_PROMPT` | `0` | Set to `1` to display long initial cloud briefs verbatim instead of compacting to 4 lines |
+| `CLOUD_ACP_RELAY_URL` / `CLOUD_ACP_RELAY_PORT` | `http://127.0.0.1:47891` | Local hook & approval relay endpoint |
+| `CLOUD_ACP_HOOK_SECRET` | `~/.cloud-acp/relay-secret` | Bearer secret shared between the local relay and Claude Cloud Environment variables |
+| `CLOUD_ACP_DISABLE_RELAY` | `0` | Set to `1` to disable local relay subscription and use polling only |
+| `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `t3` / `gh` | Override CLI binary paths |
+| `CLOUD_ACP_T3_PROVIDER` | auto-detected | Override the T3 Code provider instance ID |
