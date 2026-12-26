@@ -1,6 +1,6 @@
 {
   "name": "cloud-acp",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Agent Client Protocol (ACP) adapter for Claude Code Cloud and Codex Cloud sessions in T3 Code, Zed, and other ACP clients",
   "license": "MIT",
   "type": "module",
