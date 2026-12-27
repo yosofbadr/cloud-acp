@@ -20,11 +20,12 @@ Set up https://github.com/yosofbadr/cloud-acp for me using its skills/setup-clou
 
 ```sh
 npm install -g cloud-acp
+npx skills add yosofbadr/cloud-acp
 cloud-acp setup --install
 cloud-acp doctor
 ```
 
-That registers **Claude Cloud** in T3 Code, starts the local hook relay in the background, sets up Tailscale Funnel if you have it, and installs the agent skill. Then paste the two printed env vars (`CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET`) once into your environment at [claude.ai/code](https://claude.ai/code), and run `cloud-acp init-hooks` inside any repo you want live approvals on.
+That installs the CLI and agent skills, registers **Claude Cloud** in T3 Code, starts the local hook relay in the background, and sets up Tailscale Funnel if you have it. Then paste the two printed env vars (`CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET`) once into your environment at [claude.ai/code](https://claude.ai/code), and run `cloud-acp init-hooks` inside any repo you want live approvals on.
 
 For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/setup.md).
 
@@ -57,3 +58,5 @@ npm run check && npm test
 ```
 
 [Setup guide](docs/setup.md) · [CLI & config](docs/cli.md) · [How it works](docs/how-it-works.md) · [MIT License](LICENSE)
+
+More tools by [Yosof Badr](https://yosofbadr.com).
