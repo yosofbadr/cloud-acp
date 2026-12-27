@@ -705,3 +705,160 @@ test("CLI setup, setup --install --dry-run, doctor, and open --dry-run work clea
   assert.equal(parsed.remoteId, "session_01OpenDryRun");
   assert.equal(parsed.cwd, repo);
 });
+
+test("syncSessionsToT3 probes get_cloud_session for registered idle sessions omitted from discovery", async (t) => {
+  const { root, repo } = await makeTempGitRepo(t, "example/demo-app");
+  const stateDir = join(root, "state");
+  const t3Fixture = join(root, "fake-t3");
+  const claudeFixture = join(root, "fake-claude-rpc");
+  const stateFile = join(root, "remote-state.json");
+  const rpcLogFile = join(root, "rpc-calls.log");
+
+  await writeFile(
+    t3Fixture,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[1] === "start") {
+  console.log(JSON.stringify({ threadId: "thr_fixture_probe" }));
+} else {
+  console.log(JSON.stringify({ ok: true }));
+}
+`,
+  );
+  await chmod(t3Fixture, 0o755);
+
+  await writeFile(
+    claudeFixture,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const stateFile = process.env.TEST_REMOTE_STATE;
+const logFile = process.env.TEST_RPC_LOG;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type !== "control_request") return;
+  const req = msg.request || {};
+  if (req.subtype === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } }) + "\\n");
+    return;
+  }
+  if (req.subtype === "get_cloud_session") {
+    fs.appendFileSync(logFile, req.session_id + "\\n");
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const session = state[req.session_id];
+    process.stdout.write(JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: msg.request_id,
+        response: session ? { status: "ok", session } : { status: "not_found" },
+      },
+    }) + "\\n");
+  }
+});
+`,
+  );
+  await chmod(claudeFixture, 0o755);
+
+  const sessions = new Sessions(join(stateDir, "claude"));
+  const remoteId = "session_01OmittedRoom";
+  const { session: seeded } = await sessions.upsertRemote("claude", {
+    remoteId,
+    cwd: repo,
+    title: "Shared coordinator",
+    status: "idle",
+    updatedAt: "2026-12-27T01:00:00Z",
+  });
+  seeded.t3ThreadId = "thr_fixture_probe";
+  seeded.lastT3SyncAt = "2026-12-27T01:00:00Z";
+  await sessions.save(seeded);
+
+  const rpcEnv = {
+    ...process.env,
+    TEST_REMOTE_STATE: stateFile,
+    TEST_RPC_LOG: rpcLogFile,
+  };
+
+  // Already covered by discovery: should skip get_cloud_session probe.
+  await writeFile(stateFile, JSON.stringify({
+    [remoteId]: { id: remoteId, title: "Shared coordinator", status: "idle", updated_at: "2026-12-27T02:00:00Z" },
+  }));
+  const skippedWhenDiscovered = await syncSessionsToT3({
+    sessions,
+    providerId: "acpRegistry_claude_cloud",
+    t3Bin: t3Fixture,
+    claudeBin: claudeFixture,
+    discoveredIds: new Set([remoteId]),
+    searchRoots: [root],
+    env: rpcEnv,
+  });
+  assert.equal(skippedWhenDiscovered[0].action, "unchanged");
+  assert.equal(await readFile(rpcLogFile, "utf8").catch(() => ""), "");
+
+  // Omitted from discovery, remote has not changed -> probed once, stays unchanged.
+  await writeFile(stateFile, JSON.stringify({
+    [remoteId]: { id: remoteId, title: "Shared coordinator", status: "idle", updated_at: "2026-12-27T01:00:00Z" },
+  }));
+  const unchangedSync = await syncSessionsToT3({
+    sessions,
+    providerId: "acpRegistry_claude_cloud",
+    t3Bin: t3Fixture,
+    claudeBin: claudeFixture,
+    discoveredIds: new Set(),
+    searchRoots: [root],
+    env: rpcEnv,
+  });
+  assert.equal(unchangedSync[0].action, "unchanged");
+  assert.equal((await readFile(rpcLogFile, "utf8")).trim(), remoteId);
+
+  // Remote updated_at advances -> probed, persisted, and synced to T3 Code.
+  await writeFile(stateFile, JSON.stringify({
+    [remoteId]: { id: remoteId, title: "Shared coordinator v2", status: "idle", updated_at: "2026-12-27T03:00:00Z" },
+  }));
+  const refreshedSync = await syncSessionsToT3({
+    sessions,
+    providerId: "acpRegistry_claude_cloud",
+    t3Bin: t3Fixture,
+    claudeBin: claudeFixture,
+    discoveredIds: new Set(),
+    searchRoots: [root],
+    env: rpcEnv,
+  });
+  assert.equal(refreshedSync[0].action, "synced");
+  const afterRefresh = await sessions.get(sessionIdForRemote("claude", remoteId));
+  assert.equal(afterRefresh?.title, "Shared coordinator v2");
+  assert.equal(afterRefresh?.updatedAt, "2026-12-27T03:00:00Z");
+
+  // Remote archives without newer messages -> status saved as archived, subsequent sync skips probing.
+  await writeFile(stateFile, JSON.stringify({
+    [remoteId]: { id: remoteId, title: "Shared coordinator v2", status: "archived", updated_at: "2026-12-27T03:00:00Z" },
+  }));
+  const archivedSync = await syncSessionsToT3({
+    sessions,
+    providerId: "acpRegistry_claude_cloud",
+    t3Bin: t3Fixture,
+    claudeBin: claudeFixture,
+    discoveredIds: new Set(),
+    searchRoots: [root],
+    env: rpcEnv,
+  });
+  assert.equal(archivedSync[0].action, "unchanged");
+  const afterArchive = await sessions.get(sessionIdForRemote("claude", remoteId));
+  assert.equal(afterArchive?.status, "archived");
+
+  const callsBeforeSkip = (await readFile(rpcLogFile, "utf8")).trim().split("\n").length;
+  const skippedArchived = await syncSessionsToT3({
+    sessions,
+    providerId: "acpRegistry_claude_cloud",
+    t3Bin: t3Fixture,
+    claudeBin: claudeFixture,
+    discoveredIds: new Set(),
+    searchRoots: [root],
+    env: rpcEnv,
+  });
+  assert.equal(skippedArchived[0].action, "unchanged");
+  const callsAfterSkip = (await readFile(rpcLogFile, "utf8")).trim().split("\n").length;
+  assert.equal(callsAfterSkip, callsBeforeSkip);
+});

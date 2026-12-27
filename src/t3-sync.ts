@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { listCloudSessions, type CloudSessionInfo } from "./claude-cloud-client.js";
+import { getCloudSessions, listCloudSessions, type CloudSessionInfo } from "./claude-cloud-client.js";
 import {
   claudeLink,
   defaultWorkspaceRoots,
@@ -64,6 +64,8 @@ export interface SyncSessionsToT3Options {
   model?: string;
   t3Bin?: string;
   claudeBin?: string;
+  claudeConfigDir?: string;
+  discoveredIds?: ReadonlySet<string>;
   cwdFilter?: string;
   force?: boolean;
   dryRun?: boolean;
@@ -394,12 +396,26 @@ export async function discoverCloudSessions({
   return { cloudSessions, discovered, matched, unmatched };
 }
 
+function isArchivedSessionStatus(status: string | null | undefined): boolean {
+  return typeof status === "string" && status.trim().toLowerCase() === "archived";
+}
+
+function sessionNeedsT3Refresh(session: SessionRecord, force: boolean): boolean {
+  return (
+    force ||
+    Boolean(session.status && activeStatusPattern.test(session.status)) ||
+    (session.updatedAt || "") > (session.lastT3SyncAt || "")
+  );
+}
+
 export async function syncSessionsToT3({
   sessions,
   providerId,
   model,
   t3Bin = "t3",
   claudeBin = "claude",
+  claudeConfigDir,
+  discoveredIds,
   cwdFilter,
   force = false,
   dryRun = false,
@@ -419,6 +435,7 @@ export async function syncSessionsToT3({
   const allSessions = (await sessions.all()).filter((session) => Boolean(session.remoteId));
   const normalizedFilter = cwdFilter ? resolve(cwdFilter) : null;
   const knownPaths = allSessions.map((session) => session.cwd).filter((p): p is string => Boolean(p));
+  const candidates: SessionRecord[] = [];
   const results: T3SyncResult[] = [];
 
   for (const session of allSessions) {
@@ -440,12 +457,62 @@ export async function syncSessionsToT3({
     }
 
     if (session.cwd && normalizedFilter && resolve(session.cwd) !== normalizedFilter) continue;
+    candidates.push(session);
+  }
 
+  // Probe registered sessions omitted from list_cloud_sessions (e.g. shared project or Duet rooms).
+  if (env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1" && !force) {
+    const probeIds = candidates
+      .filter(
+        (session) =>
+          Boolean(session.t3ThreadId) &&
+          !discoveredIds?.has(session.remoteId!) &&
+          !isArchivedSessionStatus(session.status) &&
+          !sessionNeedsT3Refresh(session, false),
+      )
+      .map((session) => session.remoteId!);
+
+    if (probeIds.length > 0) {
+      const refreshed = await getCloudSessions(probeIds, {
+        claudeBin,
+        claudeConfigDir,
+        env,
+        signal,
+      }).catch((error: unknown) => {
+        if (signal?.aborted) throw error;
+        return new Map<string, CloudSessionInfo>();
+      });
+
+      for (const session of candidates) {
+        const detail = refreshed.get(session.remoteId!);
+        if (!detail) continue;
+        const nextStatus = detail.requiresAction ? "requires_action" : detail.status;
+        const nextUpdatedAt = detail.updatedAt ?? session.updatedAt;
+        const nextTitle = detail.title || session.title;
+        const nextRepo = detail.repo ?? session.repo;
+        const nextBranch = detail.branch ?? session.branch;
+        const changed =
+          nextStatus !== session.status ||
+          nextUpdatedAt !== session.updatedAt ||
+          nextTitle !== session.title ||
+          nextRepo !== session.repo ||
+          nextBranch !== session.branch;
+        session.status = nextStatus;
+        session.updatedAt = nextUpdatedAt;
+        session.title = nextTitle;
+        session.repo = nextRepo;
+        session.branch = nextBranch;
+        if (changed && !dryRun) {
+          await sessions.save(session);
+        }
+      }
+    }
+  }
+
+  for (const session of candidates) {
+    const remoteId = session.remoteId!;
     if (session.t3ThreadId) {
-      const shouldRefresh =
-        force ||
-        Boolean(session.status && activeStatusPattern.test(session.status)) ||
-        (session.updatedAt || "") > (session.lastT3SyncAt || "");
+      const shouldRefresh = sessionNeedsT3Refresh(session, force);
       if (!shouldRefresh) {
         results.push({
           remoteId,

@@ -406,6 +406,37 @@ export async function getCloudSession(
   }
 }
 
+export async function getCloudSessions(
+  sessionIds: Iterable<string>,
+  {
+    claudeBin = "claude",
+    claudeConfigDir,
+    env = process.env,
+    signal,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  }: ClaudeRpcBaseOptions = {},
+): Promise<Map<string, CloudSessionInfo>> {
+  const uniqueIds = [...new Set(Array.from(sessionIds, (id) => id.trim()).filter(Boolean))];
+  const details = new Map<string, CloudSessionInfo>();
+  if (uniqueIds.length === 0) return details;
+
+  const rpc = await openClaudeCloudRpc({ claudeBin, claudeConfigDir, env, timeoutMs, signal });
+  try {
+    for (const sessionId of uniqueIds) {
+      signal?.throwIfAborted();
+      try {
+        const body = await rpc.request({ subtype: "get_cloud_session", session_id: sessionId });
+        details.set(sessionId, decodeSessionDetailResponse(body, sessionId));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+      }
+    }
+    return details;
+  } finally {
+    await rpc.close();
+  }
+}
+
 export async function getCloudSessionTranscript(
   sessionId: string,
   {

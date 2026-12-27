@@ -571,12 +571,15 @@ async function runSync(argv: string[]): Promise<void> {
         upsert: !flags["dry-run"],
       });
     }
+    const discoveredIds = discovery ? new Set(discovery.cloudSessions.map((item) => item.remoteId)) : undefined;
     const results = await syncSessionsToT3({
       sessions,
       providerId: stringFlag(flags, "provider"),
       model: stringFlag(flags, "model"),
       t3Bin: process.env.CLOUD_ACP_T3_BIN || "t3",
       claudeBin,
+      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+      discoveredIds,
       cwdFilter: stringFlag(flags, "cwd"),
       force: Boolean(flags.force),
       dryRun: Boolean(flags["dry-run"]),
