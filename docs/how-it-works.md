@@ -20,7 +20,13 @@
 
 By default, `cloud-acp` talks to your signed-in `claude` binary over `claude -p --input-format stream-json --output-format stream-json --verbose` using its built-in control requests (`list_cloud_sessions`, `get_cloud_session`, `get_cloud_session_transcript`). Credentials never leave `claude`, no model tokens are spent, and no temporary git clone is needed (~0.5s to list sessions, ~0.6s to fetch a transcript).
 
-Because those control requests are internal to Claude Code, `cloud-acp` decodes every response strictly and automatically falls back to a disposable `git clone --shared` + `--teleport` if they ever change or fail (or when `CLOUD_ACP_DISABLE_CLOUD_RPC=1`):
+To avoid spawning a new `claude` process on every poll across multiple watched threads, `cloud-acp` keeps a persistent `claude` control-RPC process alive:
+
+- When the local relay daemon (`cloud-acp relay`) is running, watching ACP processes proxy cloud RPC calls through loopback `POST /internal/cloud-rpc`, sharing **one** persistent `claude` process (with in-flight request coalescing and idle shutdown) across all threads.
+- When the relay is unavailable or disabled, each watch loop reuses a single process-local persistent `claude` RPC child and closes it when the turn ends.
+- Watch polling uses jittered adaptive intervals during quiet stretches, skips redundant transcript/session disk rewrites when nothing changed, and backs off across transient mid-watch errors instead of failing after 3 polls.
+
+Because those control requests are internal to Claude Code, `cloud-acp` decodes every response strictly and falls back to a disposable `git clone --shared` + `--teleport` only when the control RPC is genuinely unsupported (`CloudControlUnsupportedError`) or when `CLOUD_ACP_DISABLE_CLOUD_RPC=1` — never on transient RPC timeouts:
 
 ```sh
 claude -p --teleport <session_id> --settings '{"disableAllHooks":true}' --output-format json '/cost'

@@ -2,7 +2,18 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import {
+  CloudControlRequestError,
+  CloudControlTimeoutError,
+  CloudControlUnsupportedError,
+  createPersistentClaudeRpc,
+  getCloudSession,
+  getCloudSessionTranscript,
+  listCloudSessions,
+  resolveRpcTimeoutMs,
+  type CloudSessionInfo,
+} from "./claude-cloud-client.js";
 import { parseRepoSlug } from "./claude-transcript.js";
 
 export const DEFAULT_RELAY_HOST = "127.0.0.1";
@@ -65,12 +76,51 @@ export interface RelayServerOptions {
   secret: string;
   permissionTimeoutMs?: number;
   noSubscriberGraceMs?: number;
+  claudeBin?: string;
+  claudeConfigDir?: string;
+  env?: NodeJS.ProcessEnv;
+  rpcIdleTimeoutMs?: number;
 }
 
 export interface RelayServerHandle {
   server: Server;
   closeAll: () => void;
-  getStats: () => { subscribers: number; pendingPermissions: number; sessions: number };
+  getStats: () => { subscribers: number; pendingPermissions: number; sessions: number; rpcActive: boolean };
+}
+
+export type RelayCloudRpcRequest =
+  | {
+      action: "list_sessions";
+      includeArchived?: boolean;
+      includeBridge?: boolean;
+      maxPages?: number;
+      timeoutMs?: number;
+      claudeBin?: string;
+      claudeConfigDir?: string | null;
+    }
+  | {
+      action: "get_session";
+      sessionId: string;
+      timeoutMs?: number;
+      claudeBin?: string;
+      claudeConfigDir?: string | null;
+    }
+  | {
+      action: "get_transcript";
+      sessionId: string;
+      limit?: number;
+      maxPages?: number;
+      includeSession?: boolean;
+      timeoutMs?: number;
+      claudeBin?: string;
+      claudeConfigDir?: string | null;
+    };
+
+export interface RelayCloudRpcOptions {
+  relayUrl?: string;
+  secret?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
 }
 
 export interface RelayClientOptions {
@@ -292,12 +342,44 @@ function writeSse(res: ServerResponse, eventName: string, data: unknown): boolea
   }
 }
 
+function isCompatibleClaudeBin(requested: string | undefined, configured: string): boolean {
+  if (!requested || requested === configured) return true;
+  // Treat bare "claude" and an absolute ".../claude" binary path as equivalent,
+  // while rejecting custom binaries (such as test fixtures) so they stay isolated.
+  return basename(requested) === "claude" && basename(configured) === "claude";
+}
+
+function classifyRpcError(error: unknown): { status: number; errorKind: "unsupported" | "timeout" | "request"; message: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof CloudControlUnsupportedError) {
+    return { status: 501, errorKind: "unsupported", message };
+  }
+  if (error instanceof CloudControlTimeoutError) {
+    return { status: 504, errorKind: "timeout", message };
+  }
+  return { status: 502, errorKind: "request", message };
+}
+
 export function createRelayServer({
   secret,
   permissionTimeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
   noSubscriberGraceMs = NO_SUBSCRIBER_GRACE_MS,
+  claudeBin,
+  claudeConfigDir,
+  env = process.env,
+  rpcIdleTimeoutMs = 120_000,
 }: RelayServerOptions): RelayServerHandle {
   if (!secret) throw new Error("Relay server requires a non-empty secret");
+
+  const configuredClaudeBin = claudeBin || env.CLOUD_ACP_CLAUDE_BIN || "claude";
+  const configuredClaudeConfigDir = claudeConfigDir ?? env.CLAUDE_CONFIG_DIR ?? null;
+  const sharedRpc = createPersistentClaudeRpc({
+    claudeBin: configuredClaudeBin,
+    claudeConfigDir: configuredClaudeConfigDir || undefined,
+    env,
+    idleTimeoutMs: rpcIdleTimeoutMs,
+  });
+  const inFlightRpc = new Map<string, Promise<unknown>>();
 
   const subscribers = new Map<string, RelaySubscriber>();
   const pendingPermissions = new Map<string, PendingPermission>();
@@ -493,7 +575,108 @@ export function createRelayServer({
           subscribers: subscribers.size,
           pendingPermissions: pendingPermissions.size,
           sessions: [...knownSessions.values()],
+          cloudRpc: true,
+          rpcActive: Boolean(sharedRpc.isAlive?.()),
         });
+        return;
+      }
+
+      if (req.method === "POST" && path === "/internal/cloud-rpc") {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (error) {
+          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+        const requestedBin = typeof body.claudeBin === "string" && body.claudeBin.trim() ? body.claudeBin.trim() : undefined;
+        const requestedConfigDir = typeof body.claudeConfigDir === "string" && body.claudeConfigDir.trim()
+          ? body.claudeConfigDir.trim()
+          : null;
+        if (!isCompatibleClaudeBin(requestedBin, configuredClaudeBin)) {
+          sendJson(res, 421, { ok: false, skipped: "bin_mismatch" });
+          return;
+        }
+        if (requestedConfigDir !== configuredClaudeConfigDir) {
+          sendJson(res, 421, { ok: false, skipped: "config_mismatch" });
+          return;
+        }
+
+        const action = typeof body.action === "string" ? body.action : "";
+        const timeoutMs = typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs) && body.timeoutMs > 0
+          ? body.timeoutMs
+          : resolveRpcTimeoutMs(env);
+
+        const runCoalesced = async (key: string, fn: () => Promise<unknown>): Promise<unknown> => {
+          const existing = inFlightRpc.get(key);
+          if (existing) return existing;
+          const promise = fn().finally(() => {
+            if (inFlightRpc.get(key) === promise) inFlightRpc.delete(key);
+          });
+          inFlightRpc.set(key, promise);
+          return promise;
+        };
+
+        try {
+          let result: unknown;
+          if (action === "list_sessions") {
+            const includeArchived = Boolean(body.includeArchived);
+            const includeBridge = Boolean(body.includeBridge);
+            const maxPages = typeof body.maxPages === "number" && body.maxPages > 0 ? body.maxPages : undefined;
+            const key = JSON.stringify({ action, includeArchived, includeBridge, maxPages });
+            result = await runCoalesced(key, () => listCloudSessions({
+              claudeBin: configuredClaudeBin,
+              claudeConfigDir: configuredClaudeConfigDir || undefined,
+              env,
+              timeoutMs,
+              rpc: sharedRpc,
+              includeArchived,
+              includeBridge,
+              ...(maxPages ? { maxPages } : {}),
+            }));
+          } else if (action === "get_session") {
+            const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+            if (!sessionId) {
+              sendJson(res, 400, { error: "Missing sessionId" });
+              return;
+            }
+            const key = JSON.stringify({ action, sessionId });
+            result = await runCoalesced(key, () => getCloudSession(sessionId, {
+              claudeBin: configuredClaudeBin,
+              claudeConfigDir: configuredClaudeConfigDir || undefined,
+              env,
+              timeoutMs,
+              rpc: sharedRpc,
+            }));
+          } else if (action === "get_transcript") {
+            const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+            if (!sessionId) {
+              sendJson(res, 400, { error: "Missing sessionId" });
+              return;
+            }
+            const limit = typeof body.limit === "number" && body.limit > 0 ? body.limit : undefined;
+            const maxPages = typeof body.maxPages === "number" && body.maxPages > 0 ? body.maxPages : undefined;
+            const includeSession = body.includeSession !== false;
+            const key = JSON.stringify({ action, sessionId, limit, maxPages, includeSession });
+            result = await runCoalesced(key, () => getCloudSessionTranscript(sessionId, {
+              claudeBin: configuredClaudeBin,
+              claudeConfigDir: configuredClaudeConfigDir || undefined,
+              env,
+              timeoutMs,
+              rpc: sharedRpc,
+              includeSession,
+              ...(limit ? { limit } : {}),
+              ...(maxPages ? { maxPages } : {}),
+            }));
+          } else {
+            sendJson(res, 400, { error: `Unknown cloud-rpc action: ${action}` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, result });
+        } catch (error) {
+          const { status, errorKind, message } = classifyRpcError(error);
+          sendJson(res, status, { ok: false, errorKind, error: message });
+        }
         return;
       }
 
@@ -614,6 +797,7 @@ export function createRelayServer({
   });
 
   const closeAll = (): void => {
+    void sharedRpc.close().catch(() => {});
     for (const requestId of [...pendingPermissions.keys()]) {
       resolvePermission(requestId, {});
     }
@@ -630,8 +814,113 @@ export function createRelayServer({
       subscribers: subscribers.size,
       pendingPermissions: pendingPermissions.size,
       sessions: knownSessions.size,
+      rpcActive: Boolean(sharedRpc.isAlive?.()),
     }),
   };
+}
+
+export async function callRelayCloudRpc<T = unknown>(
+  request: RelayCloudRpcRequest,
+  { relayUrl, secret, env = process.env, signal }: RelayCloudRpcOptions = {},
+): Promise<T | null> {
+  if (env.CLOUD_ACP_DISABLE_RELAY === "1") return null;
+  const resolvedSecret = secret ?? (await readRelaySecret(defaultRelayStateRoot(env), env));
+  if (!resolvedSecret) return null;
+  const port = Number(env.CLOUD_ACP_RELAY_PORT || DEFAULT_RELAY_PORT);
+  const base = (relayUrl || env.CLOUD_ACP_RELAY_URL || `http://${DEFAULT_RELAY_HOST}:${port}`).replace(/\/+$/, "");
+
+  const rpcTimeoutMs = resolveRpcTimeoutMs(env, request.timeoutMs);
+  const httpTimeoutMs = rpcTimeoutMs + 10_000;
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new CloudControlTimeoutError(`relay cloud-rpc timed out after ${Math.round(httpTimeoutMs / 1000)}s`)), httpTimeoutMs);
+  timer.unref();
+
+  let response: Response;
+  try {
+    response = await fetch(`${base}/internal/cloud-rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-cloud-acp-secret": resolvedSecret,
+      },
+      body: JSON.stringify(request),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+    if (controller.signal.aborted && controller.signal.reason instanceof CloudControlTimeoutError) {
+      throw controller.signal.reason;
+    }
+    // Relay is unreachable or refused connection; caller falls back to local RPC.
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+
+  // Older relay without /internal/cloud-rpc, auth mismatch, or bin/config mismatch -> use local RPC.
+  if (response.status === 404 || response.status === 403 || response.status === 421) {
+    return null;
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = asRecord(await response.json());
+  } catch {
+    return null;
+  }
+
+  if (response.ok && parsed.ok === true) {
+    return parsed.result as T;
+  }
+
+  const message = typeof parsed.error === "string" && parsed.error.trim()
+    ? parsed.error.trim()
+    : `Relay cloud-rpc failed (HTTP ${response.status})`;
+  if (parsed.errorKind === "unsupported" || response.status === 501) {
+    throw new CloudControlUnsupportedError(message);
+  }
+  if (parsed.errorKind === "timeout" || response.status === 504) {
+    throw new CloudControlTimeoutError(message);
+  }
+  throw new CloudControlRequestError(message);
+}
+
+export async function relayGetCloudSessionTranscript(
+  sessionId: string,
+  options: {
+    claudeBin?: string;
+    claudeConfigDir?: string;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    limit?: number;
+    maxPages?: number;
+    includeSession?: boolean;
+    relayUrl?: string;
+    secret?: string;
+  } = {},
+): Promise<{ session: CloudSessionInfo | null; entries: unknown[] } | null> {
+  return callRelayCloudRpc<{ session: CloudSessionInfo | null; entries: unknown[] }>(
+    {
+      action: "get_transcript",
+      sessionId,
+      claudeBin: options.claudeBin,
+      claudeConfigDir: options.claudeConfigDir ?? options.env?.CLAUDE_CONFIG_DIR ?? null,
+      timeoutMs: options.timeoutMs,
+      limit: options.limit,
+      maxPages: options.maxPages,
+      includeSession: options.includeSession,
+    },
+    {
+      relayUrl: options.relayUrl,
+      secret: options.secret,
+      env: options.env,
+      signal: options.signal,
+    },
+  );
 }
 
 export async function connectRelayClient({

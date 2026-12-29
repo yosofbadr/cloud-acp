@@ -11,6 +11,10 @@ import type {
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import {
+  createPersistentClaudeRpc,
+  type ClaudeCloudRpcClient,
+} from "./claude-cloud-client.js";
+import {
   claudeLink,
   claudeSessionIdPattern,
   emitTranscriptEvents,
@@ -667,6 +671,71 @@ async function openRelaySubscription(
   });
 }
 
+interface TranscriptSaveSnapshot {
+  signature: string;
+}
+
+function transcriptSnapshotSignature(transcript: ClaudeTranscript): string {
+  return JSON.stringify([
+    transcript.events.length,
+    transcript.events.at(-1)?.key ?? null,
+    transcript.repo ?? null,
+    transcript.branch ?? null,
+    transcript.vmSessionId ?? null,
+    transcript.title ?? null,
+    transcript.status ?? null,
+    transcript.workerStatus ?? null,
+    Boolean(transcript.requiresAction),
+    transcript.turnComplete,
+    transcript.hasStopMarker,
+  ]);
+}
+
+function computeWatchWaitMs({
+  basePollMs,
+  hookPollMs,
+  hooksLive,
+  quietPolls,
+  consecutiveErrors,
+  remainingMs,
+}: {
+  basePollMs: number;
+  hookPollMs: number;
+  hooksLive: boolean;
+  quietPolls: number;
+  consecutiveErrors: number;
+  remainingMs: number;
+}): number {
+  const maxRemaining = Math.max(remainingMs, 0);
+  if (maxRemaining === 0) return 0;
+
+  let rawMs: number;
+  if (consecutiveErrors > 0) {
+    const cap = basePollMs < 1_000 ? basePollMs * 4 : Math.max(basePollMs * 4, 60_000);
+    rawMs = Math.min(basePollMs * Math.pow(2, Math.min(consecutiveErrors - 1, 4)), cap);
+  } else if (hooksLive) {
+    rawMs = hookPollMs;
+  } else if (quietPolls < 3) {
+    rawMs = basePollMs;
+  } else if (quietPolls < 6) {
+    rawMs = Math.round(basePollMs * 1.5);
+  } else if (quietPolls < 10) {
+    rawMs = basePollMs * 2;
+  } else {
+    const quietCap = basePollMs < 1_000
+      ? basePollMs * 3
+      : Math.min(Math.max(basePollMs * 3, 60_000), hookPollMs);
+    rawMs = quietCap;
+  }
+
+  const jittered = rawMs >= 200
+    ? Math.round(rawMs * (0.85 + Math.random() * 0.30))
+    : rawMs;
+  return Math.min(Math.max(jittered, 50), maxRemaining);
+}
+
+const MAX_ESTABLISHED_CONSECUTIVE_ERRORS = 12;
+
 async function fetchAndEmitDelta(
   turn: ProviderTurn,
   env: NodeJS.ProcessEnv,
@@ -677,6 +746,8 @@ async function fetchAndEmitDelta(
     suppressUserPrompt,
     skipToolCallIds,
     skipToolResultIds,
+    rpc,
+    lastSnapshot = null,
   }: {
     resetCursor?: boolean;
     headerVerb?: string | null;
@@ -684,8 +755,10 @@ async function fetchAndEmitDelta(
     suppressUserPrompt?: string;
     skipToolCallIds?: Set<string>;
     skipToolResultIds?: Set<string>;
+    rpc?: ClaudeCloudRpcClient;
+    lastSnapshot?: TranscriptSaveSnapshot | null;
   } = {},
-): Promise<{ transcript: ClaudeTranscript; delta: TranscriptEvent[] }> {
+): Promise<{ transcript: ClaudeTranscript; delta: TranscriptEvent[]; snapshot: TranscriptSaveSnapshot }> {
   const remoteId = turn.remoteId!;
   const binary = env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const transcript = await fetchClaudeTranscript({
@@ -696,10 +769,16 @@ async function fetchAndEmitDelta(
     mediaDir: turn.mediaDir,
     env,
     signal: turn.signal,
+    rpc,
   });
-  await turn.saveTranscript?.(remoteId, transcript);
 
   const { delta, nextKeys } = computeEventDelta(transcript.events, turn.session, resetCursor);
+  const snapshot: TranscriptSaveSnapshot = { signature: transcriptSnapshotSignature(transcript) };
+  const unchanged = delta.length === 0 && lastSnapshot !== null && lastSnapshot.signature === snapshot.signature;
+
+  if (!unchanged) {
+    await turn.saveTranscript?.(remoteId, transcript);
+  }
 
   if (headerVerb) {
     await turn.emit(formatCloudHeader(remoteId, transcript, headerVerb));
@@ -717,16 +796,18 @@ async function fetchAndEmitDelta(
     await turn.emit(`No new events in Claude Cloud yet. ${claudeLink(remoteId)}`);
   }
 
-  await turn.updateSession?.({
-    repo: transcript.repo ?? turn.session.repo,
-    branch: transcript.branch ?? turn.session.branch,
-    vmSessionId: transcript.vmSessionId ?? turn.session.vmSessionId,
-    title: turn.session.title || transcript.title,
-    syncedEventCount: transcript.events.length,
-    syncedEventKeys: nextKeys,
-    lastSyncedAt: transcript.fetchedAt,
-  });
-  return { transcript, delta };
+  if (!unchanged) {
+    await turn.updateSession?.({
+      repo: transcript.repo ?? turn.session.repo,
+      branch: transcript.branch ?? turn.session.branch,
+      vmSessionId: transcript.vmSessionId ?? turn.session.vmSessionId,
+      title: turn.session.title || transcript.title,
+      syncedEventCount: transcript.events.length,
+      syncedEventKeys: nextKeys,
+      lastSyncedAt: transcript.fetchedAt,
+    });
+  }
+  return { transcript, delta, snapshot };
 }
 
 async function watchClaudeUntilDone(
@@ -753,9 +834,18 @@ async function watchClaudeUntilDone(
   let emittedHeader = !headerVerb;
   let stableCompletePolls = 0;
   let consecutiveErrors = 0;
+  let quietPolls = 0;
+  let warnedTransientErrors = false;
   let promptSuppressed = false;
   let sawNewEvent = !requireNewEvent;
   let firstPoll = true;
+  let lastSnapshot: TranscriptSaveSnapshot | null = null;
+
+  const persistentRpc = createPersistentClaudeRpc({
+    claudeBin: env.CLOUD_ACP_CLAUDE_BIN || "claude",
+    claudeConfigDir: env.CLAUDE_CONFIG_DIR,
+    env,
+  });
 
   const hookEmittedCalls = new Set<string>();
   const hookCompletedCalls = new Set<string>();
@@ -770,6 +860,7 @@ async function watchClaudeUntilDone(
       if (turn.signal.aborted) return;
       lastHookEventAt = Date.now();
       sawNewEvent = true;
+      quietPolls = 0;
 
       if (event.vmSessionId && event.vmSessionId !== turn.session.vmSessionId) {
         await turn.updateSession?.({
@@ -820,6 +911,7 @@ async function watchClaudeUntilDone(
       if (turn.signal.aborted) return;
       lastHookEventAt = Date.now();
       sawNewEvent = true;
+      quietPolls = 0;
 
       if (!turn.requestPermission) {
         await relay?.decide(req.requestId, "fallback");
@@ -885,18 +977,27 @@ async function watchClaudeUntilDone(
       turn.signal.throwIfAborted();
       const stoppedBeforePoll = Boolean(stopHookState.event);
       try {
-        const { transcript, delta } = await fetchAndEmitDelta(turn, env, {
+        const { transcript, delta, snapshot } = await fetchAndEmitDelta(turn, env, {
           resetCursor: firstPoll && resetCursor,
           headerVerb: emittedHeader ? null : headerVerb,
           emitEmptyNote: false,
           suppressUserPrompt: promptSuppressed ? undefined : suppressUserPrompt,
           skipToolCallIds: hookEmittedCalls,
           skipToolResultIds: hookCompletedCalls,
+          rpc: persistentRpc,
+          lastSnapshot,
         });
+        lastSnapshot = snapshot;
         firstPoll = false;
         emittedHeader = true;
         consecutiveErrors = 0;
-        if (delta.length > 0) sawNewEvent = true;
+        warnedTransientErrors = false;
+        if (delta.length > 0) {
+          sawNewEvent = true;
+          quietPolls = 0;
+        } else {
+          quietPolls += 1;
+        }
         if (delta.some((event) => event.kind === "user")) promptSuppressed = true;
 
         if (relay && (transcript.vmSessionId || transcript.branch || transcript.repo)) {
@@ -944,8 +1045,21 @@ async function watchClaudeUntilDone(
           return { settled: true };
         }
         consecutiveErrors += 1;
-        // Newly created cloud VMs can take a few seconds before teleport sees them.
-        if (consecutiveErrors >= 3 || Date.now() >= deadline) throw error;
+        if (firstPoll) {
+          // Newly created cloud VMs can take a few seconds before RPC/teleport sees them.
+          if (consecutiveErrors >= 3 || Date.now() >= deadline) throw error;
+        } else {
+          if (Date.now() >= deadline) {
+            await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(remoteId)}`);
+            return { settled: false };
+          }
+          if (consecutiveErrors >= MAX_ESTABLISHED_CONSECUTIVE_ERRORS) throw error;
+          if (consecutiveErrors === 3 && !warnedTransientErrors) {
+            warnedTransientErrors = true;
+            const detail = error instanceof Error ? error.message : String(error);
+            await turn.emit(`\n*Temporary sync issue (${detail}) — retrying in the background…*\n`);
+          }
+        }
       }
 
       if (Date.now() >= deadline) {
@@ -954,13 +1068,20 @@ async function watchClaudeUntilDone(
       }
 
       const hooksLive = lastHookEventAt > 0 && Date.now() - lastHookEventAt < 120_000;
-      const waitMs = Math.min(hooksLive ? hookPollMs : basePollMs, Math.max(deadline - Date.now(), 0));
+      const waitMs = computeWatchWaitMs({
+        basePollMs,
+        hookPollMs,
+        hooksLive,
+        quietPolls,
+        consecutiveErrors,
+        remainingMs: deadline - Date.now(),
+      });
       activeSleep = sleepInterruptible(waitMs, turn.signal);
       await activeSleep.promise;
       activeSleep = null;
     }
   } finally {
-    await relay?.close();
+    await Promise.allSettled([relay?.close(), persistentRpc.close()]);
   }
 }
 
@@ -1219,7 +1340,7 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
       launchTurn,
       async (line) => {
         const clean = stripVTControlCharacters(line).trim();
-        if (!sessionId && /Quick\s*safety\s*check/i.test(clean)) {
+        if (!sessionId && /Quick\s*safety\s*check|Trust this (?:repository|folder)/i.test(clean)) {
           throw new Error("Claude Code requires workspace trust. Open Claude Code in this checkout and review its trust prompt before retrying.");
         }
         output = (output + "\n" + clean).slice(-4000);

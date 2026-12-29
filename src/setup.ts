@@ -136,13 +136,18 @@ export function renderLaunchdPlist({
   cliPath,
   stateRoot,
   port = DEFAULT_RELAY_PORT,
+  claudeBin,
 }: {
   nodeBin: string;
   cliPath: string;
   stateRoot: string;
   port?: number;
+  claudeBin?: string;
 }): string {
   const logPath = join(stateRoot, "relay.log");
+  const claudeEntry = claudeBin
+    ? `\n    <key>CLOUD_ACP_CLAUDE_BIN</key>\n    <string>${xmlEscape(claudeBin)}</string>`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -162,7 +167,7 @@ export function renderLaunchdPlist({
     <key>CLOUD_ACP_STATE_DIR</key>
     <string>${xmlEscape(stateRoot)}</string>
     <key>CLOUD_ACP_RELAY_PORT</key>
-    <string>${port}</string>
+    <string>${port}</string>${claudeEntry}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -182,12 +187,15 @@ export function renderSystemdUnit({
   cliPath,
   stateRoot,
   port = DEFAULT_RELAY_PORT,
+  claudeBin,
 }: {
   nodeBin: string;
   cliPath: string;
   stateRoot: string;
   port?: number;
+  claudeBin?: string;
 }): string {
+  const claudeLine = claudeBin ? `\nEnvironment=CLOUD_ACP_CLAUDE_BIN=${claudeBin}` : "";
   return `[Unit]
 Description=cloud-acp local hook and approval relay
 After=network.target
@@ -196,7 +204,7 @@ After=network.target
 Type=simple
 ExecStart=${nodeBin} ${cliPath} relay
 Environment=CLOUD_ACP_STATE_DIR=${stateRoot}
-Environment=CLOUD_ACP_RELAY_PORT=${port}
+Environment=CLOUD_ACP_RELAY_PORT=${port}${claudeLine}
 Restart=on-failure
 RestartSec=3
 
@@ -223,9 +231,10 @@ export async function installRelayService({
   dryRun?: boolean;
 } = {}): Promise<RelayServiceInstallResult> {
   await loadOrCreateRelaySecret(stateRoot);
+  const claudeBin = await resolveClaudeBinary();
   if (platform === "darwin") {
     const plistPath = launchdPlistPath(home);
-    const content = renderLaunchdPlist({ nodeBin, cliPath, stateRoot, port });
+    const content = renderLaunchdPlist({ nodeBin, cliPath, stateRoot, port, claudeBin });
     if (!dryRun) {
       await mkdir(dirname(plistPath), { recursive: true });
       await writeFile(plistPath, content);
@@ -246,7 +255,7 @@ export async function installRelayService({
   }
   if (platform === "linux") {
     const unitPath = systemdUnitPath(home);
-    const content = renderSystemdUnit({ nodeBin, cliPath, stateRoot, port });
+    const content = renderSystemdUnit({ nodeBin, cliPath, stateRoot, port, claudeBin });
     if (!dryRun) {
       await mkdir(dirname(unitPath), { recursive: true });
       await writeFile(unitPath, content);

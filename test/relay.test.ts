@@ -10,8 +10,9 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
+import { CloudControlTimeoutError } from "../dist/claude-cloud-client.js";
 import { HOOK_SCRIPT_REL_PATH, installHooksInRepo } from "../dist/hooks.js";
-import { createRelayServer } from "../dist/relay.js";
+import { callRelayCloudRpc, createRelayServer, relayGetCloudSessionTranscript } from "../dist/relay.js";
 
 const execFile = promisify(execFileCallback);
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -336,4 +337,97 @@ test("installHooksInRepo writes secret-free hooks, updates .gitignore when .clau
       decision: { behavior: "allow" },
     },
   });
+});
+
+test("relay /internal/cloud-rpc shares one persistent claude RPC process, coalesces concurrent fetches, and enforces auth & bin checks", { timeout: 15_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cloud-acp-relay-rpc-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const spawnLog = join(root, "spawns.log");
+  const callLog = join(root, "calls.log");
+  const secret = "relay-rpc-secret-9999";
+
+  const relayEnv = {
+    ...process.env,
+    CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+    CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG: spawnLog,
+    CLOUD_ACP_FIXTURE_RPC_CALL_LOG: callLog,
+    CLOUD_ACP_FIXTURE_RPC_DELAY_MS: "80",
+  };
+  const relay = createRelayServer({
+    secret,
+    claudeBin: fixture,
+    env: relayEnv,
+    rpcIdleTimeoutMs: 60_000,
+  });
+  await new Promise<void>((r) => relay.server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => {
+    relay.closeAll();
+    relay.server.close();
+  });
+  const { port } = relay.server.address() as AddressInfo;
+  const base = `http://127.0.0.1:${port}`;
+
+  // Proxied requests are rejected on /internal/cloud-rpc.
+  const proxied = await fetch(`${base}/internal/cloud-rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-cloud-acp-secret": secret, "x-forwarded-for": "203.0.113.9" },
+    body: JSON.stringify({ action: "list_sessions" }),
+  });
+  assert.equal(proxied.status, 403);
+
+  // Mismatched binary returns null from client helper so callers fall back locally.
+  const mismatched = await relayGetCloudSessionTranscript("session_CloudActive1", {
+    relayUrl: base,
+    secret,
+    claudeBin: "/usr/local/bin/some-other-binary",
+    env: { ...process.env, CLAUDE_CONFIG_DIR: undefined },
+  });
+  assert.equal(mismatched, null);
+
+  // Three concurrent identical transcript requests share one claude process AND coalesce into one upstream call.
+  const [r1, r2, r3] = await Promise.all([
+    relayGetCloudSessionTranscript("session_CloudActive1", { relayUrl: base, secret, claudeBin: fixture, env: { ...process.env, CLAUDE_CONFIG_DIR: undefined } }),
+    relayGetCloudSessionTranscript("session_CloudActive1", { relayUrl: base, secret, claudeBin: fixture, env: { ...process.env, CLAUDE_CONFIG_DIR: undefined } }),
+    relayGetCloudSessionTranscript("session_CloudActive1", { relayUrl: base, secret, claudeBin: fixture, env: { ...process.env, CLAUDE_CONFIG_DIR: undefined } }),
+  ]);
+  assert.ok(r1 && r2 && r3);
+  assert.equal(r1.entries.length, 2);
+  assert.equal(r2.entries.length, 2);
+  assert.equal(r3.entries.length, 2);
+
+  // A subsequent sequential call reuses the same process without respawning.
+  const r4 = await relayGetCloudSessionTranscript("session_CloudActive1", { relayUrl: base, secret, claudeBin: fixture, env: { ...process.env, CLAUDE_CONFIG_DIR: undefined } });
+  assert.equal(r4?.entries.length, 2);
+
+  const spawns = (await readFile(spawnLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(spawns.length, 1, "relay should keep one persistent claude RPC child");
+
+  const transcriptCalls = (await readFile(callLog, "utf8")).trim().split("\n").filter(Boolean);
+  // Each coalesced fetch has 2 pages -> 2 calls for the concurrent batch + 2 for the sequential call = 4 (not 8).
+  assert.equal(transcriptCalls.length, 4, "concurrent identical requests should coalesce");
+
+  // Timeouts propagate as CloudControlTimeoutError.
+  const timeoutRelay = createRelayServer({
+    secret,
+    claudeBin: fixture,
+    env: {
+      ...process.env,
+      CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+      CLOUD_ACP_FIXTURE_RPC_HANG_SUBTYPE: "get_cloud_session",
+      CLOUD_ACP_RPC_TIMEOUT_MS: "200",
+    },
+  });
+  await new Promise<void>((r) => timeoutRelay.server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => {
+    timeoutRelay.closeAll();
+    timeoutRelay.server.close();
+  });
+  const timeoutPort = (timeoutRelay.server.address() as AddressInfo).port;
+  await assert.rejects(
+    callRelayCloudRpc(
+      { action: "get_transcript", sessionId: "session_CloudActive1", claudeBin: fixture, claudeConfigDir: null, timeoutMs: 200 },
+      { relayUrl: `http://127.0.0.1:${timeoutPort}`, secret, env: { ...process.env, CLAUDE_CONFIG_DIR: undefined } },
+    ),
+    (err: unknown) => err instanceof CloudControlTimeoutError,
+  );
 });

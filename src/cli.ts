@@ -46,6 +46,7 @@ import {
   detectTailscaleFunnel,
   installBundledSkills,
   installRelayService,
+  resolveClaudeBinary,
   runDoctor,
   uninstallRelayService,
 } from "./setup.js";
@@ -295,7 +296,13 @@ async function runRelay(argv: string[]): Promise<void> {
     return;
   }
 
-  const relay = createRelayServer({ secret });
+  const claudeBin = await resolveClaudeBinary(process.env);
+  const relay = createRelayServer({
+    secret,
+    claudeBin,
+    claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+    env: process.env,
+  });
   await new Promise<void>((resolveListen, rejectListen) => {
     relay.server.once("error", rejectListen);
     relay.server.listen(port, host, () => resolveListen());

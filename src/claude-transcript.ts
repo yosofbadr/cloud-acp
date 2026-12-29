@@ -4,7 +4,13 @@ import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "n
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { SessionUpdate, ToolCallContent, ToolKind } from "@agentclientprotocol/sdk";
-import { getCloudSession, getCloudSessionTranscript } from "./claude-cloud-client.js";
+import {
+  CloudControlUnsupportedError,
+  getCloudSession,
+  getCloudSessionTranscript,
+  type ClaudeCloudRpcClient,
+} from "./claude-cloud-client.js";
+import { relayGetCloudSessionTranscript } from "./relay.js";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
 const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+|(?:^|[\s/]))((?:session|cse)_[A-Za-z0-9]+)\b/;
@@ -144,6 +150,8 @@ export interface FetchClaudeTranscriptOptions {
   mediaDir?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  rpc?: ClaudeCloudRpcClient;
+  useRelay?: boolean;
 }
 
 // Track in-flight temp directories and temporary teleport transcripts so SIGINT/SIGTERM leaves nothing behind.
@@ -1050,20 +1058,32 @@ export async function fetchClaudeTranscript({
   mediaDir,
   env = process.env,
   signal,
+  rpc,
+  useRelay = true,
 }: FetchClaudeTranscriptOptions): Promise<ClaudeTranscript> {
   if (!claudeSessionIdPattern.test(remoteId)) {
     throw new Error(`Invalid Claude Cloud session ID: ${remoteId}`);
   }
 
   // Prefer Claude Code's built-in stream-json cloud control requests (~0.6s, no temp clone),
-  // falling back automatically to disposable --teleport if the internal RPC changes or fails.
+  // sharing one persistent `claude` process via the local relay when available.
+  // Only fall back to disposable --teleport if the control RPC is genuinely unsupported.
   if (env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
     try {
-      const { session: rpcSession, entries } = await getCloudSessionTranscript(remoteId, {
+      const relayResult = useRelay
+        ? await relayGetCloudSessionTranscript(remoteId, {
+            claudeBin,
+            claudeConfigDir,
+            env,
+            signal,
+          })
+        : null;
+      const { session: rpcSession, entries } = relayResult ?? await getCloudSessionTranscript(remoteId, {
         claudeBin,
         claudeConfigDir,
         env,
         signal,
+        rpc,
       });
       const parsed = parseClaudeTranscriptRecords(entries);
       const localOriginRepo = cwd ? await readGitOriginSlug(cwd).catch(() => null) : null;
@@ -1096,6 +1116,7 @@ export async function fetchClaudeTranscript({
       return mediaDir ? await materializeTranscriptImages(transcript, mediaDir) : transcript;
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (!(error instanceof CloudControlUnsupportedError)) throw error;
       if (!cwd) throw error;
     }
   }

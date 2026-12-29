@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
@@ -54,6 +54,9 @@ if (args[0] === "auth" && args[1] === "login") {
     console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");
   }
 } else if (args.includes("--teleport")) {
+  if (process.env.CLOUD_ACP_FIXTURE_TELEPORT_LOG) {
+    await appendFile(process.env.CLOUD_ACP_FIXTURE_TELEPORT_LOG, "teleport\n", "utf8");
+  }
   const idx = args.indexOf("--teleport");
   const remoteId = args[idx + 1];
   if (process.env.CLOUD_ACP_FIXTURE_WRONG_REPO_SLUG && process.cwd().includes("cloud-acp-probe-")) {
@@ -128,6 +131,9 @@ if (args[0] === "auth" && args[1] === "login") {
   if (process.env.CLOUD_ACP_FIXTURE_CLOUD_RPC !== "1") {
     process.exitCode = 1;
   } else {
+    if (process.env.CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG) {
+      await appendFile(process.env.CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG, "spawn\n", "utf8");
+    }
     let buf = "";
     process.stdin.setEncoding("utf8");
     const respond = (id: string, subtype: "success" | "error", payload: unknown): void => {
@@ -192,6 +198,28 @@ if (args[0] === "auth" && args[1] === "login") {
         updated_at: "2026-12-20T10:00:00.000Z",
       },
     ];
+    const readDynamicState = async (): Promise<{
+      session?: FixtureSession;
+      entries?: unknown[];
+      failNext?: Array<"error" | "exit" | "hang">;
+    } | null> => {
+      if (!process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE) return null;
+      const raw = await readFile(process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE, "utf8");
+      return JSON.parse(raw) as {
+        session?: FixtureSession;
+        entries?: unknown[];
+        failNext?: Array<"error" | "exit" | "hang">;
+      };
+    };
+    const consumeScriptedFailure = async (): Promise<"error" | "exit" | "hang" | null> => {
+      const stateFile = process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE;
+      if (!stateFile) return null;
+      const state = await readDynamicState();
+      if (!state || !Array.isArray(state.failNext) || state.failNext.length === 0) return null;
+      const next = state.failNext.shift()!;
+      await writeFile(stateFile, JSON.stringify(state), "utf8");
+      return next;
+    };
     for await (const chunk of process.stdin) {
       buf += chunk;
       let idx: number;
@@ -202,6 +230,13 @@ if (args[0] === "auth" && args[1] === "login") {
         const msg = JSON.parse(line) as { request_id: string; request?: Record<string, unknown> };
         const reqId = msg.request_id;
         const req = msg.request || {};
+        const delayMs = Number(process.env.CLOUD_ACP_FIXTURE_RPC_DELAY_MS || 0);
+        if (delayMs > 0 && req.subtype !== "initialize") {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (process.env.CLOUD_ACP_FIXTURE_RPC_HANG_SUBTYPE && req.subtype === process.env.CLOUD_ACP_FIXTURE_RPC_HANG_SUBTYPE) {
+          continue;
+        }
         if (req.subtype === "initialize") {
           respond(reqId, "success", { ok: true });
         } else if (req.subtype === "list_cloud_sessions") {
@@ -216,6 +251,26 @@ if (args[0] === "auth" && args[1] === "login") {
             respond(reqId, "success", { status: "ok", sessions: all, next_cursor: null });
           }
         } else if (req.subtype === "get_cloud_session") {
+          const failure = await consumeScriptedFailure();
+          if (failure === "exit") {
+            process.exit(1);
+          } else if (failure === "hang") {
+            continue;
+          } else if (failure === "error") {
+            respond(reqId, "error", "Temporary upstream failure");
+            continue;
+          }
+          const dynamic = await readDynamicState();
+          if (dynamic?.session) {
+            respond(reqId, "success", {
+              status: "ok",
+              title: dynamic.session.title,
+              branch: dynamic.session.branch,
+              environment_kind: dynamic.session.environment_kind,
+              session: dynamic.session,
+            });
+            continue;
+          }
           const all: FixtureSession[] = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
             ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS) as FixtureSession[])
             : defaultSessions;
@@ -228,15 +283,21 @@ if (args[0] === "auth" && args[1] === "login") {
             session: found,
           });
         } else if (req.subtype === "get_cloud_session_transcript") {
-          const entries: unknown[] = process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES
-            ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES) as unknown[])
-            : [
-                { type: "user", uuid: "ru1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-rpc-1", message: { role: "user", content: "Fix mobile layout" } },
-                { type: "assistant", uuid: "ra1", timestamp: "2026-12-26T20:00:10.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Updated layout and pushed." }] } },
-              ];
-          if (!req.cursor && entries.length > 1) {
+          if (process.env.CLOUD_ACP_FIXTURE_RPC_CALL_LOG) {
+            await appendFile(process.env.CLOUD_ACP_FIXTURE_RPC_CALL_LOG, `transcript:${String(req.session_id)}\n`, "utf8");
+          }
+          const dynamic = await readDynamicState();
+          const entries: unknown[] = dynamic?.entries
+            ? dynamic.entries
+            : process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES
+              ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_RPC_ENTRIES) as unknown[])
+              : [
+                  { type: "user", uuid: "ru1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-rpc-1", message: { role: "user", content: "Fix mobile layout" } },
+                  { type: "assistant", uuid: "ra1", timestamp: "2026-12-26T20:00:10.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Updated layout and pushed." }] } },
+                ];
+          if (!req.cursor && entries.length > 1 && !dynamic?.entries) {
             respond(reqId, "success", { status: "ok", entries: entries.slice(0, 1), next_cursor: "tpage2" });
-          } else if (req.cursor === "tpage2") {
+          } else if (req.cursor === "tpage2" && !dynamic?.entries) {
             respond(reqId, "success", { status: "ok", entries: entries.slice(1), next_cursor: null });
           } else {
             respond(reqId, "success", { status: "ok", entries, next_cursor: null });

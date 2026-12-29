@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
 import {
+  CloudControlTimeoutError,
+  createPersistentClaudeRpc,
   getCloudSession,
   getCloudSessionTranscript,
   listCloudSessions,
@@ -264,4 +266,203 @@ test("Claude environment option, session naming, upfront git notice, and Codex c
   assert.match(chunks.join(""), /--model","gpt-5\.4","--effort","xhigh","--env","env_prod"/);
   child.stdin.end();
   assert.deepEqual(await once(child, "exit"), [0, null]);
+});
+
+test("RPC timeouts throw CloudControlTimeoutError and never fall back to --teleport", { timeout: 10_000 }, async (t) => {
+  const root = await makeTempDir(t);
+  const repoDir = join(root, "demo-repo");
+  await initDemoRepo(repoDir);
+  const teleportLog = join(root, "teleport.log");
+  const env = {
+    ...process.env,
+    CLOUD_ACP_DISABLE_RELAY: "1",
+    CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+    CLOUD_ACP_FIXTURE_RPC_HANG_SUBTYPE: "get_cloud_session",
+    CLOUD_ACP_FIXTURE_TELEPORT_LOG: teleportLog,
+    CLOUD_ACP_RPC_TIMEOUT_MS: "250",
+  };
+
+  await assert.rejects(
+    fetchClaudeTranscript({
+      remoteId: "session_CloudActive1",
+      cwd: repoDir,
+      claudeBin: fixture,
+      env,
+      useRelay: false,
+    }),
+    (error: unknown) => error instanceof CloudControlTimeoutError && /did not answer get_cloud_session/.test(error.message),
+  );
+
+  const teleported = await stat(teleportLog).catch(() => null);
+  assert.equal(teleported, null, "RPC timeout must not trigger --teleport fallback");
+});
+
+test("createPersistentClaudeRpc reuses a single claude child across polls and recovers after a crash", { timeout: 10_000 }, async (t) => {
+  const root = await makeTempDir(t);
+  const spawnLog = join(root, "spawns.log");
+  const stateFile = join(root, "state.json");
+  await writeFile(stateFile, JSON.stringify({
+    session: {
+      id: "session_CloudPersist1",
+      title: "Persistent RPC test",
+      status: "running",
+      lifecycle_status: "active",
+      worker_status: "running",
+      environment_kind: "anthropic_cloud",
+      repository: { owner: "example", name: "demo-repo" },
+      branch: "claude/persist-test",
+      updated_at: "2026-12-26T20:00:00.000Z",
+    },
+    entries: [
+      { type: "user", uuid: "u1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-1", message: { role: "user", content: "Do work" } },
+    ],
+    failNext: [],
+  }), "utf8");
+
+  const env = {
+    ...process.env,
+    CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+    CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG: spawnLog,
+    CLOUD_ACP_FIXTURE_RPC_STATE_FILE: stateFile,
+  };
+  const rpc = createPersistentClaudeRpc({ claudeBin: fixture, env, idleTimeoutMs: 60_000 });
+  t.after(() => rpc.close());
+
+  const first = await getCloudSessionTranscript("session_CloudPersist1", { claudeBin: fixture, env, rpc });
+  const second = await getCloudSessionTranscript("session_CloudPersist1", { claudeBin: fixture, env, rpc });
+  assert.equal(first.entries.length, 1);
+  assert.equal(second.entries.length, 1);
+  const spawnsBeforeCrash = (await readFile(spawnLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(spawnsBeforeCrash.length, 1, "expected persistent RPC to reuse one child process");
+
+  await writeFile(stateFile, JSON.stringify({
+    session: {
+      id: "session_CloudPersist1",
+      title: "Persistent RPC test",
+      status: "idle",
+      lifecycle_status: "active",
+      worker_status: "idle",
+      environment_kind: "anthropic_cloud",
+      repository: { owner: "example", name: "demo-repo" },
+      branch: "claude/persist-test",
+      updated_at: "2026-12-26T20:01:00.000Z",
+    },
+    entries: [
+      { type: "user", uuid: "u1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-1", message: { role: "user", content: "Do work" } },
+      { type: "assistant", uuid: "a1", timestamp: "2026-12-26T20:01:00.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Done." }] } },
+    ],
+    failNext: ["exit"],
+  }), "utf8");
+
+  await assert.rejects(
+    getCloudSessionTranscript("session_CloudPersist1", { claudeBin: fixture, env, rpc }),
+    /exited/,
+  );
+
+  const recovered = await getCloudSessionTranscript("session_CloudPersist1", { claudeBin: fixture, env, rpc });
+  assert.equal(recovered.entries.length, 2);
+  const spawnsAfterRecovery = (await readFile(spawnLog, "utf8")).trim().split("\n").filter(Boolean);
+  assert.equal(spawnsAfterRecovery.length, 2, "expected persistent RPC to respawn once after child crash");
+});
+
+test("watcher survives >3 transient mid-watch RPC failures, skips idle rewrites, and recovers cleanly", { timeout: 15_000 }, async (t) => {
+  const root = await makeTempDir(t);
+  const repoDir = join(root, "demo-repo");
+  const stateDir = join(root, "state");
+  const stateFile = join(root, "rpc-state.json");
+  const spawnLog = join(root, "spawns.log");
+  await initDemoRepo(repoDir);
+
+  const baseSession = {
+    id: "session_CloudResilient1",
+    title: "Resilient watch",
+    status: "running",
+    lifecycle_status: "active",
+    worker_status: "running",
+    environment_kind: "anthropic_cloud",
+    repository: { owner: "example", name: "demo-repo" },
+    branch: "claude/resilient-watch",
+    updated_at: "2026-12-26T20:00:00.000Z",
+  };
+  await writeFile(stateFile, JSON.stringify({
+    session: baseSession,
+    entries: [
+      { type: "user", uuid: "u1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-res-1", message: { role: "user", content: "Long task" } },
+    ],
+    failNext: [],
+  }), "utf8");
+
+  const child = spawn(process.execPath, [cli, "claude"], {
+    env: {
+      ...process.env,
+      CLOUD_ACP_STATE_DIR: stateDir,
+      CLOUD_ACP_CLAUDE_BIN: fixture,
+      CLOUD_ACP_DISABLE_RELAY: "1",
+      CLOUD_ACP_POLL_MS: "60",
+      CLOUD_ACP_RPC_TIMEOUT_MS: "200",
+      CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+      CLOUD_ACP_FIXTURE_RPC_STATE_FILE: stateFile,
+      CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG: spawnLog,
+    },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const done = once(child, "exit");
+  t.after(() => child.kill());
+
+  const chunks: string[] = [];
+  const connection = acp.client({ name: "cloud-acp-resilience-test" })
+    .onNotification("session/update", ({ params }) => {
+      if (params.update.sessionUpdate === "agent_message_chunk" && params.update.content.type === "text") {
+        chunks.push(params.update.content.text);
+      }
+    })
+    .connect(acp.ndJsonStream(
+      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+    ));
+
+  await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await connection.agent.request("session/new", { cwd: repoDir, mcpServers: [] });
+
+  const watchPromise = connection.agent.request("session/prompt", {
+    sessionId,
+    prompt: [{ type: "text", text: "watch session_CloudResilient1" }],
+  });
+
+  // Wait for first successful poll to persist the cached transcript.
+  const transcriptPath = join(stateDir, "claude", "transcripts", "session_CloudResilient1.json");
+  let firstMtime = 0;
+  for (let i = 0; i < 60; i += 1) {
+    const info = await stat(transcriptPath).catch(() => null);
+    if (info) {
+      firstMtime = info.mtimeMs;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(firstMtime > 0, "expected initial transcript to be saved");
+
+  // Wait through a couple of unchanged idle polls and verify the transcript file wasn't rewritten.
+  await new Promise((r) => setTimeout(r, 220));
+  const afterIdle = await stat(transcriptPath);
+  assert.equal(afterIdle.mtimeMs, firstMtime, "expected idle poll to skip rewriting unchanged transcript");
+
+  // Inject 4 consecutive mid-watch failures (more than the old limit of 3), then transition to idle.
+  await writeFile(stateFile, JSON.stringify({
+    session: { ...baseSession, status: "idle", worker_status: "idle", updated_at: "2026-12-26T20:05:00.000Z" },
+    entries: [
+      { type: "user", uuid: "u1", timestamp: "2026-12-26T20:00:00.000Z", sessionId: "vm-res-1", message: { role: "user", content: "Long task" } },
+      { type: "assistant", uuid: "a1", timestamp: "2026-12-26T20:05:00.000Z", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Recovered and finished." }] } },
+    ],
+    failNext: ["exit", "exit", "exit", "exit"],
+  }), "utf8");
+
+  const result = await watchPromise;
+  assert.deepEqual(result, { stopReason: "end_turn" });
+  const joined = chunks.join("");
+  assert.match(joined, /Temporary sync issue/);
+  assert.match(joined, /Recovered and finished\./);
+
+  child.stdin.end();
+  assert.deepEqual(await done, [0, null]);
 });
