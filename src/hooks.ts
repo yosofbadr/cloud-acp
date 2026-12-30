@@ -38,8 +38,19 @@ const hookEvent = process.argv[2] || input.hook_event_name || "Event";
 const isPermission = hookEvent === "PermissionRequest";
 
 function startedByAgent() {
+  const marker = ${JSON.stringify(UNATTENDED_MARKER)};
   try {
-    return readFileSync(input.transcript_path, "utf8").includes(${JSON.stringify(UNATTENDED_MARKER)});
+    // Only what was sent to the session counts: one that merely reads this file has the marker in a tool result.
+    return readFileSync(input.transcript_path, "utf8").split("\\n").some((line) => {
+      if (!line.includes(marker)) return false;
+      const record = JSON.parse(line);
+      if (record.type !== "user") return false;
+      const content = record.message?.content;
+      const texts = typeof content === "string"
+        ? [content]
+        : (content ?? []).filter((block) => block.type === "text").map((block) => block.text);
+      return texts.some((text) => text.includes(marker));
+    });
   } catch {
     return false;
   }

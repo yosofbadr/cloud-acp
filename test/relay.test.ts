@@ -343,7 +343,7 @@ test("installHooksInRepo writes secret-free hooks, updates .gitignore when .clau
 test("the hook turns a prompt nobody can answer into a question, only in sessions an agent started", async (t) => {
   const { repo } = await makeTempGitRepo(t, "example/demo-app");
   await installHooksInRepo(repo);
-  const run = async (toolName: string, brief: string, remote = "true"): Promise<string> => {
+  const run = async (toolName: string, brief: unknown, remote = "true"): Promise<string> => {
     const transcript = join(repo, "transcript.jsonl");
     await writeFile(transcript, JSON.stringify({ type: "user", message: { role: "user", content: brief } }) + "\n");
     const child = spawn(process.execPath, [join(repo, HOOK_SCRIPT_REL_PATH), "PreToolUse"], {
@@ -368,7 +368,10 @@ test("the hook turns a prompt nobody can answer into a question, only in session
     assert.ok(hookSpecificOutput.permissionDecisionReason.includes(QUESTION_INSTRUCTIONS));
   }
   assert.equal(await run("Bash", started), "");
+  assert.notEqual(await run("AskUserQuestion", [{ type: "text", text: started }]), "");
   assert.equal(await run("AskUserQuestion", "Add drafts"), "");
+  const readMarker = [{ type: "tool_result", tool_use_id: "toolu_1", content: UNATTENDED_MARKER }];
+  assert.equal(await run("AskUserQuestion", readMarker), "");
   assert.equal(await run("AskUserQuestion", started, ""), "");
 });
 
