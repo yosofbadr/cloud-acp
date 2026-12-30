@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
 import { CloudControlTimeoutError } from "../dist/claude-cloud-client.js";
 import { HOOK_SCRIPT_REL_PATH, installHooksInRepo } from "../dist/hooks.js";
+import { QUESTION_INSTRUCTIONS, UNATTENDED_MARKER } from "../dist/questions.js";
 import { callRelayCloudRpc, createRelayServer, relayGetCloudSessionTranscript } from "../dist/relay.js";
 
 const execFile = promisify(execFileCallback);
@@ -337,6 +338,38 @@ test("installHooksInRepo writes secret-free hooks, updates .gitignore when .clau
       decision: { behavior: "allow" },
     },
   });
+});
+
+test("the hook turns a prompt nobody can answer into a question, only in sessions an agent started", async (t) => {
+  const { repo } = await makeTempGitRepo(t, "example/demo-app");
+  await installHooksInRepo(repo);
+  const run = async (toolName: string, brief: string, remote = "true"): Promise<string> => {
+    const transcript = join(repo, "transcript.jsonl");
+    await writeFile(transcript, JSON.stringify({ type: "user", message: { role: "user", content: brief } }) + "\n");
+    const child = spawn(process.execPath, [join(repo, HOOK_SCRIPT_REL_PATH), "PreToolUse"], {
+      cwd: repo,
+      env: { ...process.env, CLAUDE_CODE_REMOTE: remote, CLOUD_ACP_HOOK_URL: "", CLOUD_ACP_HOOK_SECRET: "" },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    let stdout = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: {}, transcript_path: transcript }));
+    assert.deepEqual(await once(child, "close"), [0, null]);
+    return stdout;
+  };
+  const started = `Add drafts\n\n(${UNATTENDED_MARKER})`;
+  for (const tool of ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]) {
+    const { hookSpecificOutput } = JSON.parse(await run(tool, started)) as {
+      hookSpecificOutput: { hookEventName: string; permissionDecision: string; permissionDecisionReason: string };
+    };
+    assert.equal(hookSpecificOutput.hookEventName, "PreToolUse");
+    assert.equal(hookSpecificOutput.permissionDecision, "deny");
+    assert.ok(hookSpecificOutput.permissionDecisionReason.includes(QUESTION_INSTRUCTIONS));
+  }
+  assert.equal(await run("Bash", started), "");
+  assert.equal(await run("AskUserQuestion", "Add drafts"), "");
+  assert.equal(await run("AskUserQuestion", started, ""), "");
 });
 
 test("relay /internal/cloud-rpc shares one persistent claude RPC process, coalesces concurrent fetches, and enforces auth & bin checks", { timeout: 15_000 }, async (t) => {

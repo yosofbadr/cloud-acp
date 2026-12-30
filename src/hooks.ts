@@ -2,25 +2,21 @@ import { execFile as execFileCallback } from "node:child_process";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { QUESTION_INSTRUCTIONS, UNATTENDED_MARKER } from "./questions.js";
 
 const execFile = promisify(execFileCallback);
 
 export const HOOK_SCRIPT_REL_PATH = ".claude/hooks/cloud-acp-hook.mjs";
 
 export const CLOUD_ACP_HOOK_SCRIPT = `#!/usr/bin/env node
-// Bridges Claude Code Cloud (CLAUDE_CODE_REMOTE=true) hook events and interactive
-// PermissionRequest prompts to a local cloud-acp relay. No-ops locally or when unconfigured.
+// In Claude Code Cloud (CLAUDE_CODE_REMOTE=true), turns question and plan prompts nobody can
+// answer into a question at the end of the turn, and bridges hook events and PermissionRequest
+// prompts to a local cloud-acp relay when one is configured. No-ops locally.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 if (process.env.CLAUDE_CODE_REMOTE !== "true") {
-  process.exit(0);
-}
-
-const baseUrl = (process.env.CLOUD_ACP_HOOK_URL || "").trim().replace(/\\/+$/, "");
-const secret = (process.env.CLOUD_ACP_HOOK_SECRET || "").trim();
-if (!baseUrl || !secret) {
   process.exit(0);
 }
 
@@ -40,6 +36,35 @@ try {
 
 const hookEvent = process.argv[2] || input.hook_event_name || "Event";
 const isPermission = hookEvent === "PermissionRequest";
+
+function startedByAgent() {
+  try {
+    return readFileSync(input.transcript_path, "utf8").includes(${JSON.stringify(UNATTENDED_MARKER)});
+  } catch {
+    return false;
+  }
+}
+
+if (
+  hookEvent === "PreToolUse" &&
+  ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"].includes(input.tool_name) &&
+  startedByAgent()
+) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: "Nobody can answer this prompt here. " + ${JSON.stringify(QUESTION_INSTRUCTIONS)},
+    },
+  }) + "\\n");
+  process.exit(0);
+}
+
+const baseUrl = (process.env.CLOUD_ACP_HOOK_URL || "").trim().replace(/\\/+$/, "");
+const secret = (process.env.CLOUD_ACP_HOOK_SECRET || "").trim();
+if (!baseUrl || !secret) {
+  process.exit(0);
+}
 
 function gitValue(args) {
   try {
