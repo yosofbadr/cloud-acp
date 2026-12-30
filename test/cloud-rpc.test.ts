@@ -188,6 +188,7 @@ test("discoverCloudSessions, list --cloud, sync --discover --dry-run, and ACP se
 
 test("Claude environment option, session naming, upfront git notice, and Codex config options work", async (t) => {
   assert.equal(sessionNameFromPrompt("# Fix bug\nmore details"), "Fix bug");
+  assert.equal(sessionNameFromPrompt("Act as the general sub-agent for this task.\n\nTask: Fix the login form"), "Fix the login form");
   assert.ok(sessionNameFromPrompt("a".repeat(80))?.endsWith("..."));
 
   const claudeEnv = { CLOUD_ACP_CLAUDE_ENVS: "ccpool_prod=Prod Runner,ccpool_dev=Dev Runner" };

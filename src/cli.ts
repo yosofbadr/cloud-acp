@@ -838,6 +838,7 @@ function buildAuthMethods(
 async function serve(provider: ProviderName): Promise<void> {
   const sessions = new Sessions(join(stateRoot(), provider));
   const active = new Map<string, AbortController>();
+  let clientShowsForms = false;
 
   function validateWorkspace({ cwd }: { cwd: string }): string {
     if (!isAbsolute(cwd)) throw acp.RequestError.invalidParams(undefined, "Expected an absolute workspace path");
@@ -851,15 +852,18 @@ async function serve(provider: ProviderName): Promise<void> {
   }
 
   const agent = acp.agent({ name: "cloud-acp" })
-    .onRequest("initialize", ({ params }) => ({
-      protocolVersion: acp.PROTOCOL_VERSION,
-      agentInfo: { name: "cloud-acp", title: provider === "codex" ? "Codex Cloud" : "Claude Cloud", version },
-      agentCapabilities: {
-        loadSession: true,
-        sessionCapabilities: { list: {}, resume: {} },
-      },
-      authMethods: buildAuthMethods(provider, params?.clientCapabilities),
-    }))
+    .onRequest("initialize", ({ params }) => {
+      clientShowsForms = Boolean(params?.clientCapabilities?.elicitation?.form);
+      return {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentInfo: { name: "cloud-acp", title: provider === "codex" ? "Codex Cloud" : "Claude Cloud", version },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { list: {}, resume: {} },
+        },
+        authMethods: buildAuthMethods(provider, params?.clientCapabilities),
+      };
+    })
     .onRequest("session/new", async ({ params }) => {
       const session = await sessions.create(validateWorkspace(params));
       return {
@@ -958,6 +962,12 @@ async function serve(provider: ProviderName): Promise<void> {
             sessionId,
             ...request,
           });
+        const requestForm = (message: string, requestedSchema: acp.ElicitationSchema) =>
+          client.request(
+            acp.methods.client.elicitation.create,
+            { mode: "form", sessionId, message, requestedSchema },
+            { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
+          );
         await providers[provider]({
           cwd: sessionCwd,
           remoteId: session.remoteId,
@@ -968,6 +978,7 @@ async function serve(provider: ProviderName): Promise<void> {
           emit,
           emitUpdate,
           requestPermission,
+          requestForm: clientShowsForms ? requestForm : undefined,
           saveTranscript: (remoteId, transcript) => sessions.saveTranscript(remoteId, transcript),
           updateSession: async (patch) => {
             Object.assign(session, patch, { updatedAt: new Date().toISOString() });

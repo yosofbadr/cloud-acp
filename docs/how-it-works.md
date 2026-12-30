@@ -24,7 +24,7 @@ To avoid spawning a new `claude` process on every poll across multiple watched t
 
 - When the local relay daemon (`cloud-acp relay`) is running, watching ACP processes proxy cloud RPC calls through loopback `POST /internal/cloud-rpc`, sharing **one** persistent `claude` process (with in-flight request coalescing and idle shutdown) across all threads.
 - When the relay is unavailable or disabled, each watch loop reuses a single process-local persistent `claude` RPC child and closes it when the turn ends.
-- Watch polling uses jittered adaptive intervals during quiet stretches, skips redundant transcript/session disk rewrites when nothing changed, and backs off across transient mid-watch errors instead of failing after 3 polls.
+- Watch polling uses jittered adaptive intervals during quiet stretches, skips redundant transcript/session disk rewrites when nothing changed, and backs off across transient mid-watch errors instead of failing after 3 polls. An established watch gives up only after 30 minutes without one successful read.
 
 Because those control requests are internal to Claude Code, `cloud-acp` decodes every response strictly and falls back to a disposable `git clone --shared` + `--teleport` only when the control RPC is genuinely unsupported (`CloudControlUnsupportedError`) or when `CLOUD_ACP_DISABLE_CLOUD_RPC=1` — never on transient RPC timeouts:
 
@@ -35,6 +35,19 @@ claude -p --teleport <session_id> --settings '{"disableAllHooks":true}' --output
 inside a disposable `git clone --shared` directory. Running `/cost` downloads the session transcript without spending model tokens or modifying your local checkout. Both the temporary clone and the temporary `~/.claude/projects/.../<uuid>.jsonl` file are deleted immediately after reading (and on `SIGINT`/`SIGTERM`).
 
 Delta tracking uses per-event keys (`syncedEventKeys`) rather than array lengths so sessions that compact mid-run continue streaming cleanly.
+
+## Launching and unattended sessions
+
+A client such as T3 Code starts cloud sessions on behalf of a parent agent, so nobody is looking at the session's own page.
+
+- **Launch:** the `claude` CLI gives the create call 15 seconds. When that call, or a git step before it, times out, `cloud-acp` retries for up to `CLOUD_ACP_LAUNCH_MINUTES`. With `CLOUD_ACP_AUTO_BRANCH=1` it first looks for a session that already carries the launch branch name, so a create call that succeeded late is adopted and not repeated.
+- **No GitHub checkout:** a launch from a folder that is not in a GitHub checkout fails at once and lists the checkouts inside it. Such a session would have no code and would stop to ask for a repository.
+- **Fewer requests:** sessions start with `--permission-mode auto`, and the brief ends with a note that nobody can answer the question tool, a plan or an approval prompt there.
+- **Questions and plans:** the note tells the session to end its turn with a fenced `question` block, JSON in the shape of Claude Code's question tool. `cloud-acp` opens it as an ACP form (`elicitation/create`), which T3 Code shows as a question card that the user or the parent agent can answer. The answer goes to the session as its next message, and the same turn keeps following it. A dismissed form, or a client without form support, ends the turn with the question as text, and an ordinary reply answers it.
+- **Enforcing it:** with the hook from `cloud-acp install-hooks` committed, a session that still opens the question tool or plan mode is told to use the block instead. This part needs no relay, URL or secret. It applies only to sessions whose brief carries the note, so sessions a person starts keep their own prompts.
+- **Held requests:** Claude Cloud accepts the answer to a permission request only through a `PermissionRequest` hook or on its own page. A follow-up message waits behind the request. If a session is still held on the second poll and no approval card is open, the turn ends with what it asked for and a link, which wakes the parent agent.
+
+Sessions attached with `watch <url>` whose brief lacks the note stay watched while held, because a person opened them.
 
 ## Live hook & approval relay
 

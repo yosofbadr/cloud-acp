@@ -24,6 +24,7 @@ export interface CloudSessionInfo {
   lifecycleStatus: string | null;
   workerStatus: string | null;
   requiresAction: boolean;
+  needsAction: string | null;
   environmentKind: string | null;
   environmentId: string | null;
   repo: string | null;
@@ -145,6 +146,7 @@ export function normalizeCloudSession(raw: unknown): CloudSessionInfo {
     lifecycleStatus,
     workerStatus,
     requiresAction,
+    needsAction: requiresAction && isObject(raw.summary) ? optString(raw.summary, "needs_action") : null,
     environmentKind: optString(raw, "environment_kind"),
     environmentId: optString(raw, "environment_id"),
     repo,

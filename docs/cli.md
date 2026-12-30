@@ -34,7 +34,7 @@ cloud-acp t3-provider
 
 ## In-thread commands (Claude Cloud)
 
-- `watch <url|session_id>` or `attach <url|session_id>` — attach to an existing cloud session as the first message of a thread and stream it until idle.
+- `watch <url|session_id>` or `attach <url|session_id>` — attach to an existing cloud session as the first message of a thread and stream it until idle. Add `--unattended` after the URL to end the turn when the session is held on a request, instead of waiting for someone to answer it.
 - `/sync` (or `/refresh`) — run a one-shot transcript delta fetch.
 - `/watch [minutes]` — resume watching an active cloud session.
 - Any other reply — sends a follow-up via `claude -p --cloud <session_id>` and streams the reply back into the same turn. Clicking **Stop** stops local watching without terminating the cloud VM.
@@ -59,7 +59,10 @@ cloud-acp t3-provider
 | `CLOUD_ACP_CODEX_ENV_FLAG` | `--env` | Override the Codex CLI environment flag (set `--cloud-env` for older Codex builds) |
 | `CLOUD_ACP_POLL_MS` | `20000` | Base transcript poll interval (ms) when hooks are inactive (backs off gently during quiet stretches with jitter) |
 | `CLOUD_ACP_HOOK_POLL_MS` | `60000` | Background transcript poll interval (ms) while live hooks are active |
-| `CLOUD_ACP_WATCH_MINUTES` | `30` | Maximum watch duration per turn before pausing |
+| `CLOUD_ACP_WATCH_MINUTES` | `0` (until the session finishes) | Maximum watch duration per turn before pausing |
+| `CLOUD_ACP_LAUNCH_MINUTES` | `15` | How long a launch keeps retrying when GitHub or Claude Cloud does not answer in time |
+| `CLOUD_ACP_CLAUDE_PERMISSION_MODE` | `auto` | Permission mode for new Claude Cloud sessions; `default` leaves it to the account setting |
+| `CLOUD_ACP_ALLOW_NO_REPO` | `0` | Set to `1` to allow a Claude Cloud launch from a folder that is not a GitHub checkout |
 | `CLOUD_ACP_WAIT_REPLY` | `1` | Set to `0` to return immediately after queuing follow-ups |
 | `CLOUD_ACP_FULL_PROMPT` | `0` | Set to `1` to display long initial cloud briefs verbatim instead of compacting to 4 lines |
 | `CLOUD_ACP_RELAY_URL` / `CLOUD_ACP_RELAY_PORT` | `http://127.0.0.1:47891` | Local hook & approval relay endpoint |

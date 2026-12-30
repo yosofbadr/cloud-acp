@@ -10,6 +10,7 @@ import {
   getCloudSessionTranscript,
   type ClaudeCloudRpcClient,
 } from "./claude-cloud-client.js";
+import { renderQuestionBlocks } from "./questions.js";
 import { relayGetCloudSessionTranscript } from "./relay.js";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
@@ -127,6 +128,7 @@ export interface ClaudeTranscript extends ParsedClaudeTranscript {
   status?: string | null;
   workerStatus?: string | null;
   requiresAction?: boolean;
+  needsAction?: string | null;
   source?: "cloud_rpc" | "teleport";
   fetchedAt: string;
 }
@@ -1105,6 +1107,7 @@ export async function fetchClaudeTranscript({
         status: rpcStatus,
         workerStatus: rpcWorkerStatus,
         requiresAction,
+        needsAction: rpcSession?.needsAction ?? null,
         vmSessionId: parsed.vmSessionId,
         lastTimestamp: parsed.lastTimestamp || rpcSession?.lastEventAt || rpcSession?.updatedAt || null,
         turnComplete,
@@ -1443,7 +1446,7 @@ export async function emitTranscriptEvents(
     } else if (event.kind === "assistant") {
       await emitUpdate({
         sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: event.text + "\n" },
+        content: { type: "text", text: renderQuestionBlocks(event.text) + "\n" },
       });
     }
   }

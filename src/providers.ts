@@ -1,17 +1,21 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify, stripVTControlCharacters } from "node:util";
 import type {
+  CreateElicitationResponse,
+  ElicitationSchema,
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import {
   createPersistentClaudeRpc,
+  getCloudSessionTranscript,
+  listCloudSessions,
   type ClaudeCloudRpcClient,
 } from "./claude-cloud-client.js";
 import {
@@ -37,6 +41,15 @@ import {
   type RelayEvent,
   type RelayPermissionRequest,
 } from "./relay.js";
+import {
+  QUESTION_INSTRUCTIONS,
+  UNATTENDED_MARKER,
+  buildQuestionForm,
+  findQuestions,
+  formatAnswers,
+  renderQuestionBlocks,
+  type CloudQuestion,
+} from "./questions.js";
 import type { SessionRecord, Sessions } from "./sessions.js";
 
 const execFile = promisify(execFileCallback);
@@ -53,6 +66,8 @@ export type PermissionRequester = (
   request: Omit<RequestPermissionRequest, "sessionId">,
 ) => Promise<RequestPermissionResponse>;
 
+export type FormRequester = (message: string, requestedSchema: ElicitationSchema) => Promise<CreateElicitationResponse>;
+
 export interface ProviderTurn {
   cwd: string;
   remoteId?: string;
@@ -63,6 +78,7 @@ export interface ProviderTurn {
   emit: (chunk: string) => Promise<void> | void;
   emitUpdate: EmitSessionUpdate;
   requestPermission?: PermissionRequester;
+  requestForm?: FormRequester;
   saveTranscript?: (remoteId: string, transcript: ClaudeTranscript) => Promise<void>;
   updateSession?: (patch: Partial<SessionRecord>) => Promise<void>;
   remember: (remoteId: string) => Promise<void>;
@@ -548,7 +564,7 @@ export function applyClaudeConfigOption(
 }
 
 const claudeSessionIdInOutput = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+)((?:session|cse)_[A-Za-z0-9]+)\b/;
-const attachCommandPattern = /^(?:\/?(attach|watch)(?:\s+--watch)?\s+)?(?:https:\/\/claude\.ai\/code\/)?((?:session|cse)_[A-Za-z0-9]+)(?:\?\S*)?$/i;
+const attachCommandPattern = /^(?:\/?(attach|watch)(?:\s+--watch)?\s+)?(?:https:\/\/claude\.ai\/code\/)?((?:session|cse)_[A-Za-z0-9]+)(?:\?\S*)?(\s+--unattended)?$/i;
 const syncCommandPattern = /^\/?(?:sync|refresh)$/i;
 const watchCommandPattern = /^\/?watch(?:\s+(\d+(?:\.\d+)?))?$/i;
 
@@ -735,6 +751,29 @@ function computeWatchWaitMs({
 }
 
 const MAX_ESTABLISHED_CONSECUTIVE_ERRORS = 12;
+const ESTABLISHED_ERROR_GRACE_MS = 30 * 60_000;
+const UNATTENDED_NOTE =
+  `(${UNATTENDED_MARKER} Nobody can answer the question tool, a plan or an approval prompt here, and one of those stops the session. ` +
+  "Do not use the question tool, enter plan mode or request more repositories. Make small choices yourself and say what you chose. " +
+  `${QUESTION_INSTRUCTIONS})`;
+
+function describeHeldRequest(transcript: ClaudeTranscript): { label: string; detail: string } {
+  const asked = transcript.needsAction?.match(/^Approve or deny (.+)$/)?.[1] ?? null;
+  const answered = new Set(transcript.events.flatMap((event) => event.kind === "tool_result" ? [event.toolCallId] : []));
+  const open = transcript.events.filter(
+    (event): event is Extract<TranscriptEvent, { kind: "tool_call" }> => event.kind === "tool_call" && !answered.has(event.toolCallId),
+  );
+  const call = open.findLast((event) => event.name === asked) ?? open.at(-1);
+  return {
+    label: asked ?? call?.name ?? transcript.needsAction ?? "an unnamed request",
+    detail: call ? `\n\n\`\`\`json\n${JSON.stringify(call.input, null, 2).slice(0, 4_000)}\n\`\`\`` : "",
+  };
+}
+
+function watchMinutesFromEnv(env: NodeJS.ProcessEnv): number {
+  const minutes = Number(env.CLOUD_ACP_WATCH_MINUTES);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : Infinity;
+}
 
 async function fetchAndEmitDelta(
   turn: ProviderTurn,
@@ -810,27 +849,83 @@ async function fetchAndEmitDelta(
   return { transcript, delta, snapshot };
 }
 
+interface WatchOptions {
+  requireNewEvent?: boolean;
+  maxMinutes?: number;
+  sessionKnown?: boolean;
+  headerVerb?: string | null;
+  resetCursor?: boolean;
+  suppressUserPrompt?: string;
+}
+
+interface WatchOutcome {
+  settled: boolean;
+  transcript?: ClaudeTranscript;
+  finalMessage?: string;
+}
+
+function openQuestions({ transcript, finalMessage }: WatchOutcome): CloudQuestion[] | null {
+  if (finalMessage) return findQuestions(finalMessage);
+  for (const event of transcript?.events.toReversed() ?? []) {
+    if (event.kind === "user" || event.kind === "tool_call") return null;
+    const questions = event.kind === "assistant" ? findQuestions(event.text) : null;
+    if (questions) return questions;
+  }
+  return null;
+}
+
+async function askQuestions(turn: ProviderTurn, questions: CloudQuestion[]): Promise<string | null> {
+  if (!turn.requestForm) return null;
+  const response = await turn.requestForm("The cloud session has a question.", buildQuestionForm(questions)).catch(() => null);
+  turn.signal.throwIfAborted();
+  return response?.action === "accept"
+    ? formatAnswers(questions, (response as Extract<CreateElicitationResponse, { action: "accept" }>).content)
+    : null;
+}
+
+async function watchAndAnswer(
+  turn: ProviderTurn,
+  env: NodeJS.ProcessEnv,
+  options: WatchOptions,
+): Promise<WatchOutcome & { awaitingAnswer: boolean }> {
+  let outcome = await watchClaudeUntilDone(turn, env, options);
+  while (outcome.settled) {
+    const questions = openQuestions(outcome);
+    if (!questions) break;
+    const answer = await askQuestions(turn, questions);
+    if (!answer) {
+      await turn.emit("\n\n*The cloud session is waiting for this answer. Reply here and it continues.*\n");
+      return { ...outcome, awaitingAnswer: true };
+    }
+    await turn.emit(`\n\n${answer}\n\n`);
+    await sendCloudMessage(turn, env, answer);
+    await sleep(followUpDelayMs(env), turn.signal);
+    outcome = await watchClaudeUntilDone(turn, env, {
+      requireNewEvent: true,
+      sessionKnown: true,
+      maxMinutes: options.maxMinutes,
+      suppressUserPrompt: answer,
+    });
+  }
+  return { ...outcome, awaitingAnswer: false };
+}
+
 async function watchClaudeUntilDone(
   turn: ProviderTurn,
   env: NodeJS.ProcessEnv,
   {
     requireNewEvent = false,
-    maxMinutes = Number(env.CLOUD_ACP_WATCH_MINUTES || 30),
+    maxMinutes = watchMinutesFromEnv(env),
+    sessionKnown = false,
     headerVerb = null,
     resetCursor = false,
     suppressUserPrompt,
-  }: {
-    requireNewEvent?: boolean;
-    maxMinutes?: number;
-    headerVerb?: string | null;
-    resetCursor?: boolean;
-    suppressUserPrompt?: string;
-  } = {},
-): Promise<{ settled: boolean; transcript?: ClaudeTranscript }> {
+  }: WatchOptions = {},
+): Promise<WatchOutcome> {
   const remoteId = turn.remoteId!;
   const basePollMs = Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50);
   const hookPollMs = Math.max(Number(env.CLOUD_ACP_HOOK_POLL_MS || 60_000), basePollMs);
-  const deadline = Date.now() + Math.min(Math.max(maxMinutes, 0.05), 60) * 60_000;
+  const deadline = Date.now() + Math.max(maxMinutes, 0.05) * 60_000;
   let emittedHeader = !headerVerb;
   let stableCompletePolls = 0;
   let consecutiveErrors = 0;
@@ -854,6 +949,8 @@ async function watchClaudeUntilDone(
   let activeSleep: { promise: Promise<void>; wake: () => void } | null = null;
   let activePermissionCount = 0;
   let notifiedRequiresAction = false;
+  let heldPolls = 0;
+  let lastSuccessAt = Date.now();
 
   const relay = await openRelaySubscription(turn, env, {
     onEvent: async (event) => {
@@ -991,6 +1088,7 @@ async function watchClaudeUntilDone(
         firstPoll = false;
         emittedHeader = true;
         consecutiveErrors = 0;
+        lastSuccessAt = Date.now();
         warnedTransientErrors = false;
         if (delta.length > 0) {
           sawNewEvent = true;
@@ -1008,26 +1106,45 @@ async function watchClaudeUntilDone(
           });
         }
 
+        const unattended = turn.session.unattended ||
+          transcript.events.some((event) => event.kind === "user" && event.text.includes(UNATTENDED_MARKER));
         if (transcript.requiresAction && activePermissionCount === 0) {
-          if (!notifiedRequiresAction) {
+          heldPolls += 1;
+          const request = describeHeldRequest(transcript);
+          // One poll of grace lets a hook-delivered approval card or an answer in flight land first.
+          if (unattended && heldPolls >= 2) {
+            await turn.emit(
+              `\n**Not finished: the cloud session is held on a request for ${request.label}.** ` +
+              "Claude Cloud accepts the answer only on its own page, and a message sent here waits behind the request. " +
+              "Work it has not pushed is only in that session. If the request can be avoided, start a new session " +
+              "that already has what this one asked for. " +
+              `Otherwise answer it at ${claudeLink(remoteId)}, then send \`/watch\` here.${request.detail}\n`,
+            );
+            return { settled: false, transcript };
+          }
+          if (!unattended && !notifiedRequiresAction) {
             notifiedRequiresAction = true;
             await turn.emit(
-              `\n*Claude Cloud is waiting for approval or input — open ${claudeLink(remoteId)} to respond.*\n\n`,
+              `\n*Claude Cloud is waiting for approval or input (${request.label}) — open ${claudeLink(remoteId)} to respond.*\n\n`,
             );
           }
-        } else if (!transcript.requiresAction) {
-          notifiedRequiresAction = false;
+        } else {
+          heldPolls = 0;
+          if (!transcript.requiresAction) notifiedRequiresAction = false;
         }
 
         const hasEnoughEvents = sawNewEvent && (transcript.events.length > 0 || stoppedBeforePoll);
-        const readyToFinish = hasEnoughEvents && (transcript.turnComplete || stoppedBeforePoll) && activePermissionCount === 0;
+        // The service can report the session idle before it has picked up the message just sent.
+        const messageUnread = requireNewEvent && transcript.events.at(-1)?.kind === "user" && quietPolls < 3;
+        const readyToFinish = hasEnoughEvents && !messageUnread && (transcript.turnComplete || stoppedBeforePoll) && activePermissionCount === 0;
 
         if (stoppedBeforePoll && activePermissionCount === 0) {
           const emittedAssistant = delta.some((e) => e.kind === "assistant");
-          if (!emittedAssistant && !transcript.turnComplete && stopHookState.event?.lastAssistantMessage) {
-            await turn.emit(stopHookState.event.lastAssistantMessage + "\n");
+          const lastMessage = stopHookState.event?.lastAssistantMessage;
+          if (!emittedAssistant && !transcript.turnComplete && lastMessage) {
+            await turn.emit(renderQuestionBlocks(lastMessage) + "\n");
           }
-          return { settled: true, transcript };
+          return { settled: true, transcript, finalMessage: lastMessage ?? undefined };
         }
         if (readyToFinish && (transcript.hasStopMarker || (delta.length === 0 && stableCompletePolls >= 1))) {
           return { settled: true, transcript };
@@ -1041,11 +1158,12 @@ async function watchClaudeUntilDone(
       } catch (error) {
         if (turn.signal.aborted) throw error;
         if (stoppedBeforePoll && stopHookState.event?.lastAssistantMessage) {
-          await turn.emit(stopHookState.event.lastAssistantMessage + "\n");
-          return { settled: true };
+          const lastMessage = stopHookState.event.lastAssistantMessage;
+          await turn.emit(renderQuestionBlocks(lastMessage) + "\n");
+          return { settled: true, finalMessage: lastMessage };
         }
         consecutiveErrors += 1;
-        if (firstPoll) {
+        if (firstPoll && !sessionKnown) {
           // Newly created cloud VMs can take a few seconds before RPC/teleport sees them.
           if (consecutiveErrors >= 3 || Date.now() >= deadline) throw error;
         } else {
@@ -1053,7 +1171,10 @@ async function watchClaudeUntilDone(
             await turn.emit(`\nStill running in Claude Cloud — send \`/watch\` to keep following. ${claudeLink(remoteId)}`);
             return { settled: false };
           }
-          if (consecutiveErrors >= MAX_ESTABLISHED_CONSECUTIVE_ERRORS) throw error;
+          if (
+            consecutiveErrors >= MAX_ESTABLISHED_CONSECUTIVE_ERRORS &&
+            Date.now() - lastSuccessAt >= ESTABLISHED_ERROR_GRACE_MS
+          ) throw error;
           if (consecutiveErrors === 3 && !warnedTransientErrors) {
             warnedTransientErrors = true;
             const detail = error instanceof Error ? error.message : String(error);
@@ -1089,11 +1210,18 @@ function shellQuote(value: string): string {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-export function sessionNameFromPrompt(prompt: string): string | null {
-  const firstLine = String(prompt || "")
+function firstDescriptiveLine(prompt: string): string {
+  const lines = String(prompt || "")
     .split(/\r?\n/)
     .map((line) => line.replace(/^[#>*`\s-]+/, "").replace(/\s+/g, " ").trim())
-    .find(Boolean) || "";
+    .filter(Boolean);
+  // Clients open every delegated brief with the same role line, which would give all sessions one name.
+  const line = lines.find((candidate) => !/^act as (?:the|an?) .*sub-?agent\b/i.test(candidate)) ?? lines[0] ?? "";
+  return line.replace(/^(?:task|goal):\s+/i, "");
+}
+
+export function sessionNameFromPrompt(prompt: string): string | null {
+  const firstLine = firstDescriptiveLine(prompt);
   if (!firstLine) return null;
   return firstLine.length > 60 ? firstLine.slice(0, 57).trimEnd() + "..." : firstLine;
 }
@@ -1132,13 +1260,20 @@ export async function checkLocalGitCloudNotice(cwd: string): Promise<string | nu
 function launchCloudPtyCommand(
   binary: string,
   prompt: string,
-  { model, effort, environment, name }: { model?: string; effort?: string; environment?: string; name?: string | null } = {},
+  { model, effort, environment, permissionMode, name }: {
+    model?: string;
+    effort?: string;
+    environment?: string;
+    permissionMode?: string;
+    name?: string | null;
+  } = {},
 ): { command: string; args: string[] } {
   const taskArg = "Task:\n" + prompt;
   const extra: string[] = [];
   if (model && model !== "default") extra.push("--model", model);
   if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort);
   if (environment && environment !== "default") extra.push("--environment", environment);
+  if (permissionMode && permissionMode !== "default") extra.push("--permission-mode", permissionMode);
   if (name) extra.push("-n", name);
   if (process.platform === "darwin") {
     return { command: "/usr/bin/script", args: ["-q", "/dev/null", binary, "--cloud", taskArg, ...extra] };
@@ -1152,11 +1287,7 @@ function launchCloudPtyCommand(
 }
 
 function branchSlugFromPrompt(prompt: string): string {
-  const firstLine = String(prompt || "")
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^[#>*`\s-]+/, "").trim())
-    .find(Boolean) || "";
-  const slug = firstLine
+  const slug = firstDescriptiveLine(prompt)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -1170,6 +1301,7 @@ interface IsolatedWorktree {
   repo: string;
   branch: string;
   baseRef: string;
+  baseSha: string;
   worktreeDir: string;
   cleanup: (options?: { deleteRemote?: boolean }) => Promise<void>;
 }
@@ -1180,25 +1312,30 @@ async function prepareIsolatedCloudWorktree(
   cwd: string,
   prompt: string,
   env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
 ): Promise<IsolatedWorktree | null> {
   if (env.CLOUD_ACP_AUTO_BRANCH !== "1") return null;
   const repo = await readGitOriginSlug(cwd).catch(() => null);
   if (!repo) return null;
 
-  const symref = await execFile("git", ["-C", cwd, "ls-remote", "--symref", "origin", "HEAD"], { timeout: 15_000 })
-    .then((r) => r.stdout.match(/ref: refs\/heads\/([^\t\r\n]+)\tHEAD/)?.[1] || "main")
-    .catch(() => null);
-  if (!symref) return null;
+  const retries = { signal, budgetMs: launchBudgetMs(env) };
+  const remoteHead = await retryNetwork(
+    () => execFile("git", ["-C", cwd, "ls-remote", "--symref", "origin", "HEAD"], { timeout: 30_000 }),
+    retries,
+  ).catch(rethrowNetworkError);
+  if (!remoteHead) return null;
+  const symref = remoteHead.stdout.match(/ref: refs\/heads\/([^\t\r\n]+)\tHEAD/)?.[1] || "main";
 
-  const currentBranch = await execFile("git", ["-C", cwd, "branch", "--show-current"], { timeout: 5_000 })
+  const currentBranch = await execFile("git", ["-C", cwd, "branch", "--show-current"], { timeout: 15_000 })
     .then((r) => r.stdout.trim())
     .catch(() => "");
   let baseRef = symref;
   if (currentBranch && currentBranch !== symref) {
-    const remoteHasBranch = await execFile("git", ["-C", cwd, "ls-remote", "--heads", "origin", currentBranch], { timeout: 10_000 })
-      .then((r) => Boolean(r.stdout.trim()))
-      .catch(() => false);
-    if (remoteHasBranch) baseRef = currentBranch;
+    const remoteBranch = await retryNetwork(
+      () => execFile("git", ["-C", cwd, "ls-remote", "--heads", "origin", currentBranch], { timeout: 30_000 }),
+      retries,
+    ).catch(rethrowNetworkError);
+    if (remoteBranch?.stdout.trim()) baseRef = currentBranch;
   }
 
   const branch = branchSlugFromPrompt(prompt);
@@ -1219,16 +1356,136 @@ async function prepareIsolatedCloudWorktree(
   };
 
   try {
-    await execFile("git", ["-C", cwd, "fetch", "-q", "origin", baseRef], { timeout: 20_000 });
-    await execFile("git", ["-C", cwd, "worktree", "add", "-q", "--no-track", "-b", branch, worktreeDir, "FETCH_HEAD"], { timeout: 20_000 });
+    await retryNetwork(() => execFile("git", ["-C", cwd, "fetch", "-q", "origin", baseRef], { timeout: 60_000 }), retries);
+    const base = await execFile("git", ["-C", cwd, "rev-parse", "FETCH_HEAD"], { timeout: 15_000 });
+    await execFile("git", ["-C", cwd, "worktree", "add", "-q", "--no-track", "-b", branch, worktreeDir, base.stdout.trim()], { timeout: 60_000 });
     worktreeAdded = true;
-    await execFile("git", ["-C", worktreeDir, "push", "-q", "--no-verify", "-u", "origin", branch], { timeout: 20_000 });
     branchPushed = true;
-    return { repo, branch, baseRef, worktreeDir, cleanup };
-  } catch {
+    await retryNetwork(
+      () => execFile("git", ["-C", worktreeDir, "push", "-q", "--no-verify", "-u", "origin", branch], { timeout: 60_000 }),
+      retries,
+    );
+    return { repo, branch, baseRef, baseSha: base.stdout.trim(), worktreeDir, cleanup };
+  } catch (error) {
     await cleanup({ deleteRemote: true });
+    if (signal.aborted || isNetworkError(error)) throw error;
     return null;
   }
+}
+
+// The service reports a branch name of its own even when the work went to the launch branch or nowhere.
+async function pushedBranch(cwd: string, isolated: IsolatedWorktree, reported?: string | null): Promise<string | null> {
+  const names = [isolated.branch, reported].filter((name): name is string => Boolean(name));
+  const remote = await execFile("git", ["-C", cwd, "ls-remote", "--heads", "origin", ...names.map((name) => `refs/heads/${name}`)], { timeout: 30_000 })
+    .catch(() => null);
+  if (!remote) return isolated.branch;
+  const heads = new Map(remote.stdout.trim().split("\n").map((line) => {
+    const [sha, ref = ""] = line.split("\t");
+    return [ref.replace("refs/heads/", ""), sha] as const;
+  }));
+  return names.find((name) => heads.has(name) && heads.get(name) !== isolated.baseSha) ?? null;
+}
+
+function launchBudgetMs(env: NodeJS.ProcessEnv): number {
+  const minutes = Number(env.CLOUD_ACP_LAUNCH_MINUTES);
+  return (Number.isFinite(minutes) && minutes >= 0 && env.CLOUD_ACP_LAUNCH_MINUTES ? minutes : 15) * 60_000;
+}
+
+const networkErrorPattern =
+  /timeout of \d+ms exceeded|timed? ?out|ETIMEDOUT|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|network error|fetch failed|could not resolve host|connection (?:reset|refused|closed)|early EOF|status code (?:429|5\d\d)|could not be read right now/i;
+
+function isNetworkError(error: unknown): boolean {
+  if (error instanceof Error && "killed" in error && error.killed === true) return true;
+  return networkErrorPattern.test(error instanceof Error ? error.message : String(error));
+}
+
+function rethrowNetworkError(error: unknown): null {
+  if (isNetworkError(error)) throw error;
+  return null;
+}
+
+async function retryNetwork<T>(
+  attempt: () => Promise<T>,
+  { signal, budgetMs, onRetry }: { signal: AbortSignal; budgetMs: number; onRetry?: (error: unknown) => Promise<T | null> },
+): Promise<T> {
+  const deadline = Date.now() + budgetMs;
+  for (let tries = 0; ; tries += 1) {
+    signal.throwIfAborted();
+    try {
+      return await attempt();
+    } catch (error) {
+      if (signal.aborted || !isNetworkError(error) || Date.now() >= deadline) throw error;
+      await sleep(Math.min(1_000 * 2 ** tries, 15_000), signal);
+      const recovered = await onRetry?.(error);
+      if (recovered) return recovered;
+    }
+  }
+}
+
+async function findLaunchedSession(
+  marker: string,
+  startedAt: number,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const rpc = createPersistentClaudeRpc({
+    claudeBin: env.CLOUD_ACP_CLAUDE_BIN || "claude",
+    claudeConfigDir: env.CLAUDE_CONFIG_DIR,
+    env,
+  });
+  const retries = { signal, budgetMs: launchBudgetMs(env) };
+  try {
+    const recent = (await retryNetwork(() => listCloudSessions({ rpc, env, signal, maxPages: 1 }), retries))
+      .filter((session) => session.createdAt && Date.parse(session.createdAt) >= startedAt - 60_000);
+    for (const session of recent) {
+      const { entries } = await retryNetwork(
+        () => getCloudSessionTranscript(session.remoteId, { rpc, env, signal, includeSession: false }),
+        retries,
+      );
+      if (entries.some((entry) => JSON.stringify(entry).includes(marker))) return session.remoteId;
+    }
+    return null;
+  } finally {
+    await rpc.close();
+  }
+}
+
+function followUpDelayMs(env: NodeJS.ProcessEnv): number {
+  return Math.min(Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50), 5_000);
+}
+
+async function sendCloudMessage(turn: ProviderTurn, env: NodeJS.ProcessEnv, message: string): Promise<void> {
+  await retryNetwork(async () => {
+    let response: Record<string, unknown> | undefined;
+    const result = await run(
+      env.CLOUD_ACP_CLAUDE_BIN || "claude",
+      ["-p", "--cloud", turn.remoteId!, "--output-format", "json"],
+      turn,
+      (line) => { response = parseJson(line) ?? response; },
+      { timeout: 120_000, input: message },
+    );
+    const errorMsg = typeof response?.error === "string" ? response.error : undefined;
+    requireSuccess(result, response?.ok === true && response.session_id === turn.remoteId, errorMsg, "Claude Cloud follow-up");
+  }, { signal: turn.signal, budgetMs: launchBudgetMs(env) });
+}
+
+async function requireGitHubCheckout(cwd: string): Promise<void> {
+  const root = await execFile("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 15_000 })
+    .then((result) => result.stdout.trim())
+    .catch(() => cwd);
+  if (await isGitRepoWithOrigin(root)) return;
+  const children = await readdir(cwd, { withFileTypes: true }).catch(() => []);
+  const checkouts: string[] = [];
+  for (const child of children) {
+    if (!child.isDirectory()) continue;
+    const slug = await readGitOriginSlug(join(cwd, child.name)).catch(() => null);
+    if (slug) checkouts.push(`${child.name} (${slug})`);
+  }
+  const hint = checkouts.length > 0 ? ` Checkouts inside it: ${checkouts.slice(0, 10).join(", ")}.` : "";
+  throw new Error(
+    `No cloud session was started: ${cwd} is not a GitHub checkout, so the session would have no code to work on.` +
+    `${hint} Start it from the project or worktree of the repository it should change.`,
+  );
 }
 
 async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
@@ -1243,9 +1500,10 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
       const remoteId = attachMatch[2];
       await turn.remember(remoteId);
       turn.remoteId = remoteId;
+      if (attachMatch[3]) await turn.updateSession?.({ unattended: true });
 
       if (forceWatch) {
-        await watchClaudeUntilDone(turn, env, {
+        await watchAndAnswer(turn, env, {
           requireNewEvent: false,
           resetCursor: true,
           headerVerb: "Watching Claude Cloud session:",
@@ -1259,7 +1517,7 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
         emitEmptyNote: false,
       });
       if (!transcript.turnComplete && env.CLOUD_ACP_WAIT_REPLY !== "0") {
-        await watchClaudeUntilDone(turn, env, {
+        await watchAndAnswer(turn, env, {
           requireNewEvent: false,
           resetCursor: false,
         });
@@ -1278,24 +1536,15 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
 
     const watchMatch = trimmed.match(watchCommandPattern);
     if (watchMatch) {
-      const minutes = Number(watchMatch[1] ?? env.CLOUD_ACP_WATCH_MINUTES ?? 30);
-      await watchClaudeUntilDone(turn, env, {
+      const minutes = watchMatch[1] ? Number(watchMatch[1]) : watchMinutesFromEnv(env);
+      await watchAndAnswer(turn, env, {
         requireNewEvent: false,
         maxMinutes: minutes,
       });
       return;
     }
 
-    let response: Record<string, unknown> | undefined;
-    const result = await run(
-      binary,
-      ["-p", "--cloud", turn.remoteId, "--output-format", "json"],
-      turn,
-      (line) => { response = parseJson(line) ?? response; },
-      { timeout: 120_000, input: turn.prompt },
-    );
-    const errorMsg = typeof response?.error === "string" ? response.error : undefined;
-    requireSuccess(result, response?.ok === true && response.session_id === turn.remoteId, errorMsg, "Claude Cloud follow-up");
+    await sendCloudMessage(turn, env, turn.prompt);
 
     const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
     if (!canPoll) {
@@ -1303,23 +1552,25 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
       return;
     }
 
-    const initialDelayMs = Math.min(Math.max(Number(env.CLOUD_ACP_POLL_MS || 20_000), 50), 5000);
-    await sleep(initialDelayMs, turn.signal);
-    await watchClaudeUntilDone(turn, env, {
+    await sleep(followUpDelayMs(env), turn.signal);
+    await watchAndAnswer(turn, env, {
       requireNewEvent: true,
+      sessionKnown: true,
       suppressUserPrompt: turn.prompt,
     });
     return;
   }
 
-  const isolated = await prepareIsolatedCloudWorktree(turn.cwd, turn.prompt, env);
+  if (env.CLOUD_ACP_ALLOW_NO_REPO !== "1") await requireGitHubCheckout(turn.cwd);
+  const isolated = await prepareIsolatedCloudWorktree(turn.cwd, turn.prompt, env, turn.signal);
   if (!isolated) {
     const gitNotice = await checkLocalGitCloudNotice(turn.cwd);
     if (gitNotice) await turn.emit(gitNotice + "\n\n");
   }
+  const brief = `${turn.prompt}\n\n${UNATTENDED_NOTE}`;
   const launchPrompt = isolated
-    ? `${turn.prompt}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
-    : turn.prompt;
+    ? `${brief}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
+    : brief;
   const launchModel = turn.session.selectedModel || env.CLOUD_ACP_CLAUDE_MODEL || undefined;
   const launchEffort = turn.session.selectedEffort || env.CLOUD_ACP_CLAUDE_EFFORT || undefined;
   const launchEnv = turn.session.selectedEnvironment || env.CLOUD_ACP_CLAUDE_ENV || undefined;
@@ -1328,12 +1579,29 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
     model: launchModel,
     effort: launchEffort,
     environment: launchEnv,
+    permissionMode: env.CLOUD_ACP_CLAUDE_PERMISSION_MODE || "auto",
     name: launchName,
   });
   const launchTurn: ProviderTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
   let sessionId: string | undefined;
-  let output = "";
-  try {
+  const adopt = async (id: string): Promise<void> => {
+    await turn.remember(id);
+    await turn.updateSession?.({
+      unattended: true,
+      ...(isolated ? { repo: isolated.repo, branch: isolated.branch, baseRef: isolated.baseRef } : {}),
+    });
+    sessionId = id;
+    turn.remoteId = id;
+    const metaParts: string[] = [];
+    if (isolated) metaParts.push(`Branch: \`${isolated.branch}\``);
+    if (launchModel && launchModel !== "default") metaParts.push(`Model: \`${launchModel}\``);
+    if (launchEffort) metaParts.push(`Effort: \`${launchEffort}\``);
+    if (launchEnv && launchEnv !== "default") metaParts.push(`Environment: \`${launchEnv}\``);
+    const metaNote = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
+    await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + metaNote);
+  };
+  const launch = async (): Promise<string> => {
+    let output = "";
     const result = await run(
       pty.command,
       pty.args,
@@ -1345,25 +1613,29 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
         }
         output = (output + "\n" + clean).slice(-4000);
         const id = clean.match(claudeSessionIdInOutput)?.[1];
-        if (!sessionId && id) {
-          await turn.remember(id);
-          if (isolated) {
-            await turn.updateSession?.({ repo: isolated.repo, branch: isolated.branch, baseRef: isolated.baseRef });
-          }
-          sessionId = id;
-          turn.remoteId = id;
-          const metaParts: string[] = [];
-          if (isolated) metaParts.push(`Branch: \`${isolated.branch}\``);
-          if (launchModel && launchModel !== "default") metaParts.push(`Model: \`${launchModel}\``);
-          if (launchEffort) metaParts.push(`Effort: \`${launchEffort}\``);
-          if (launchEnv && launchEnv !== "default") metaParts.push(`Environment: \`${launchEnv}\``);
-          const metaNote = metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : "";
-          await turn.emit("Started a Claude Cloud session. " + claudeLink(id) + metaNote);
-        }
+        if (!sessionId && id) await adopt(id);
       },
       { timeout: 120_000, interrupt: "SIGTERM" },
     );
-    requireSuccess(result, Boolean(sessionId), output.trim(), "Claude Cloud launch");
+    if (!sessionId) requireSuccess(result, false, output.trim(), "Claude Cloud launch");
+    return sessionId!;
+  };
+  try {
+    const startedAt = Date.now();
+    let reportedRetry = false;
+    const launchedId = await retryNetwork(launch, {
+      signal: turn.signal,
+      budgetMs: launchBudgetMs(env),
+      // The create call can time out here after the service accepted it, so look before starting another.
+      onRetry: async () => {
+        if (!reportedRetry) {
+          reportedRetry = true;
+          await turn.emit("*Claude Cloud did not answer in time. Retrying the launch.*\n\n");
+        }
+        return isolated ? findLaunchedSession(isolated.branch, startedAt, env, turn.signal) : null;
+      },
+    });
+    if (!sessionId) await adopt(launchedId);
   } finally {
     await isolated?.cleanup({ deleteRemote: !sessionId });
   }
@@ -1371,20 +1643,24 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
   const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
   if (canPoll && sessionId) {
     await turn.emit("\n\n");
-    const outcome = await watchClaudeUntilDone(turn, env, {
+    const outcome = await watchAndAnswer(turn, env, {
       requireNewEvent: false,
       resetCursor: true,
+      sessionKnown: true,
       suppressUserPrompt: "Task:\n" + launchPrompt,
     });
-    if (outcome?.settled) {
-      const finalBranch = outcome.transcript?.branch || turn.session.branch || isolated?.branch;
+    if (outcome.settled && !outcome.awaitingAnswer) {
       const prUrl = extractPullRequestUrl(outcome.transcript);
+      const reportedBranch = outcome.transcript?.branch || turn.session.branch;
+      const finalBranch = isolated ? await pushedBranch(turn.cwd, isolated, reportedBranch) : reportedBranch;
+      const prPart = prUrl ? ` · PR: ${prUrl}` : "";
       if (isolated && finalBranch) {
-        const prPart = prUrl ? ` · PR: ${prUrl}` : "";
         await turn.emit(
           `\n---\nCloud session finished on \`${finalBranch}\` (base \`${isolated.baseRef}\`). ` +
           `Review with \`git fetch origin ${finalBranch} && git diff origin/${isolated.baseRef}...origin/${finalBranch}\`${prPart} · ${claudeLink(sessionId)}\n`,
         );
+      } else if (isolated) {
+        await turn.emit(`\n---\nCloud session finished and pushed no commits${prPart} · ${claudeLink(sessionId)}\n`);
       } else if (finalBranch || prUrl) {
         const summaryParts: string[] = [];
         if (finalBranch) summaryParts.push(`Branch: \`${finalBranch}\``);

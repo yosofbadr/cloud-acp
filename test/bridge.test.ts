@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile as execFileCallback, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
 
+const execFile = promisify(execFileCallback);
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const fixture = fileURLToPath(new URL("./provider-fixture.js", import.meta.url));
 
@@ -18,7 +20,15 @@ async function workspace(t: TestContext): Promise<string> {
   return directory;
 }
 
-async function connect(t: TestContext, provider: "codex" | "claude", cwd: string) {
+type AnswerForm = (request: acp.CreateElicitationRequest) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>;
+
+async function connect(
+  t: TestContext,
+  provider: "codex" | "claude",
+  cwd: string,
+  env: NodeJS.ProcessEnv = {},
+  answerForm?: AnswerForm,
+) {
   const child = spawn(process.execPath, [cli, provider], {
     env: {
       ...process.env,
@@ -26,6 +36,8 @@ async function connect(t: TestContext, provider: "codex" | "claude", cwd: string
       CLOUD_ACP_CODEX_BIN: fixture,
       CLOUD_ACP_CODEX_ENV: "env_fixture",
       CLOUD_ACP_CLAUDE_BIN: fixture,
+      CLOUD_ACP_ALLOW_NO_REPO: "1",
+      ...env,
     },
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -39,12 +51,19 @@ async function connect(t: TestContext, provider: "codex" | "claude", cwd: string
         for (const listener of onChunk) listener(params.update.content.text);
       }
     })
+    .onRequest("elicitation/create", ({ params }) => {
+      assert.ok(answerForm, "The client did not offer forms");
+      return answerForm(params);
+    })
     .connect(acp.ndJsonStream(
       Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
     ));
   t.after(() => child.kill());
-  const result = await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const result = await connection.agent.request("initialize", {
+    protocolVersion: 1,
+    clientCapabilities: answerForm ? { elicitation: { form: {} } } : {},
+  });
   assert.equal(result.protocolVersion, 1);
   assert.deepEqual(result.agentCapabilities?.sessionCapabilities, { list: {}, resume: {} });
 
@@ -115,6 +134,287 @@ test("Claude starts in a PTY and queues a follow-up on the same session", {
     "Started a Claude Cloud session. https://claude.ai/code/session_Test123",
     "Follow-up queued in Claude Cloud. https://claude.ai/code/session_Test123",
   ]);
+  await client.close();
+});
+
+async function githubCheckout(t: TestContext): Promise<string> {
+  const root = await workspace(t);
+  const origin = join(root, "origin.git");
+  const repo = join(root, "demo-repo");
+  const git = (...args: string[]) => execFile("git", args);
+  await git("init", "-q", "--bare", "-b", "main", origin);
+  await git("init", "-q", "-b", "main", repo);
+  await git("-C", repo, "config", "user.email", "test@example.com");
+  await git("-C", repo, "config", "user.name", "Test User");
+  await git("-C", repo, "config", `url.${origin}.insteadOf`, "https://github.com/example/demo-repo.git");
+  await git("-C", repo, "remote", "add", "origin", "https://github.com/example/demo-repo.git");
+  await writeFile(join(repo, "README.md"), "# Demo\n", "utf8");
+  await git("-C", repo, "add", "README.md");
+  await git("-C", repo, "commit", "-q", "-m", "init");
+  await git("-C", repo, "push", "-q", "origin", "main");
+  return repo;
+}
+
+test("Claude launch retries when the create call times out", {
+  timeout: 20_000,
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const cwd = await workspace(t);
+  const log = join(cwd, "launches");
+  const client = await connect(t, "claude", cwd, {
+    CLOUD_ACP_FIXTURE_LAUNCH_LOG: log,
+    CLOUD_ACP_FIXTURE_LAUNCH_TIMEOUTS: "2",
+  });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "First Claude prompt");
+  assert.equal(await readFile(log, "utf8"), "launch\nlaunch\nlaunch\n");
+  assert.deepEqual(client.text, [
+    "*Claude Cloud did not answer in time. Retrying the launch.*\n\n",
+    "Started a Claude Cloud session. https://claude.ai/code/session_Test123",
+  ]);
+  await client.close();
+});
+
+for (const pushes of [false, true]) test(`Claude launch adopts a session created before the call timed out and reports ${pushes ? "its pushed branch" : "that nothing was pushed"}`, {
+  timeout: 20_000,
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const repo = await githubCheckout(t);
+  const root = join(repo, "..");
+  const log = join(root, "launches");
+  const client = await connect(t, "claude", repo, {
+    CLOUD_ACP_STATE_DIR: join(root, "state"),
+    CLOUD_ACP_ALLOW_NO_REPO: "",
+    CLOUD_ACP_AUTO_BRANCH: "1",
+    CLOUD_ACP_POLL_MS: "50",
+    CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+    CLOUD_ACP_FIXTURE_RPC_STATE_FILE: join(root, "rpc.json"),
+    CLOUD_ACP_FIXTURE_LAUNCH_LOG: log,
+    CLOUD_ACP_FIXTURE_LAUNCH_TIMEOUTS: "1",
+    CLOUD_ACP_FIXTURE_LAUNCH_ACCEPTED: "1",
+    CLOUD_ACP_FIXTURE_LAUNCH_PUSHES: pushes ? "1" : "",
+  });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "First Claude prompt");
+  assert.equal(await readFile(log, "utf8"), "launch\n");
+  assert.match(client.text.join(""), /Started a Claude Cloud session\. https:\/\/claude\.ai\/code\/session_Test123 · Branch: `claude\/acp-/);
+  assert.match(client.text.join(""), /Late session finished\./);
+  assert.match(client.text.join(""), pushes ? /Cloud session finished on `claude\/acp-/ : /Cloud session finished and pushed no commits/);
+  await client.close();
+});
+
+test("Claude refuses to launch outside a GitHub checkout and names the ones inside", {
+  timeout: 10_000,
+}, async (t) => {
+  const repo = await githubCheckout(t);
+  const root = join(repo, "..");
+  const refused = await connect(t, "claude", root, { CLOUD_ACP_ALLOW_NO_REPO: "" });
+  const { sessionId } = await refused.newSession();
+  await assert.rejects(
+    refused.prompt(sessionId, "First Claude prompt"),
+    /not a GitHub checkout.*Checkouts inside it: demo-repo \(example\/demo-repo\)/,
+  );
+  await refused.close();
+});
+
+test("Claude launches from a folder inside a GitHub checkout", {
+  timeout: 10_000,
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const inside = join(await githubCheckout(t), "packages", "app");
+  await mkdir(inside, { recursive: true });
+  const client = await connect(t, "claude", inside, { CLOUD_ACP_ALLOW_NO_REPO: "" });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "First Claude prompt");
+  assert.match(client.text.join(""), /Started a Claude Cloud session/);
+  await client.close();
+});
+
+test("a held request ends an unattended turn and leaves an attached one watching", {
+  timeout: 20_000,
+}, async (t) => {
+  const cwd = await workspace(t);
+  const stateFile = join(cwd, "rpc.json");
+  const heldSession = {
+    id: "session_Test123",
+    title: "Held",
+    status: "requires_action",
+    lifecycle_status: "active",
+    worker_status: "requires_action",
+    environment_kind: "anthropic_cloud",
+    repository: { owner: "example", name: "demo-repo" },
+    branch: "claude/held",
+    updated_at: "2026-12-26T20:00:00.000Z",
+    summary: { needs_action: "Approve or deny Bash" },
+  };
+  await writeFile(stateFile, JSON.stringify({
+    session: heldSession,
+    entries: [
+      { type: "user", uuid: "h1", message: { role: "user", content: "Clean the build" } },
+      { type: "assistant", uuid: "h2", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "tool_use", id: "toolu_h", name: "Bash", input: { command: "rm -rf build" } }] } },
+    ],
+  }), "utf8");
+  const client = await connect(t, "claude", cwd, {
+    CLOUD_ACP_POLL_MS: "50",
+    CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+    CLOUD_ACP_FIXTURE_RPC_STATE_FILE: stateFile,
+  });
+
+  const unattended = await client.newSession();
+  assert.deepEqual(
+    await client.prompt(unattended.sessionId, "watch session_Test123 --unattended"),
+    { stopReason: "end_turn" },
+  );
+  const text = client.text.join("");
+  assert.match(text, /Not finished: the cloud session is held on a request for Bash/);
+  assert.match(text, /rm -rf build/);
+  assert.match(text, /https:\/\/claude\.ai\/code\/session_Test123/);
+
+  client.text.length = 0;
+  const attached = await client.newSession();
+  const watching = client.prompt(attached.sessionId, "watch session_Test123");
+  await new Promise<void>((resolve) => {
+    client.onChunk.add((chunk) => { if (chunk.includes("waiting for approval or input (Bash)")) resolve(); });
+  });
+  await client.cancel(attached.sessionId);
+  assert.deepEqual(await watching, { stopReason: "cancelled" });
+  assert.doesNotMatch(client.text.join(""), /Not finished/);
+  await client.close();
+});
+
+const questionBlock = (questions: unknown): string => "```question\n" + JSON.stringify({ questions }) + "\n```";
+
+async function askingSession(cwd: string, message: string, replies: string[] = []) {
+  const stateFile = join(cwd, "rpc.json");
+  await writeFile(stateFile, JSON.stringify({
+    session: {
+      id: "session_Test123",
+      title: "Asking",
+      status: "idle",
+      lifecycle_status: "active",
+      worker_status: "idle",
+      environment_kind: "anthropic_cloud",
+      repository: { owner: "example", name: "demo-repo" },
+      branch: "claude/asking",
+      updated_at: "2026-12-26T20:00:00.000Z",
+    },
+    entries: [
+      { type: "user", uuid: "q1", message: { role: "user", content: "Add drafts" } },
+      { type: "assistant", uuid: "q2", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: message }] } },
+    ],
+    replies,
+  }), "utf8");
+  return {
+    env: {
+      CLOUD_ACP_POLL_MS: "50",
+      CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
+      CLOUD_ACP_FIXTURE_RPC_STATE_FILE: stateFile,
+    },
+    sent: async () => (JSON.parse(await readFile(stateFile, "utf8")) as { sent?: string[] }).sent ?? [],
+  };
+}
+
+test("a cloud session's questions open as forms and the answers continue it in one turn", {
+  timeout: 30_000,
+}, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, "Pushed the editor.\n\n" + questionBlock([
+    { header: "Storage", question: "Where should drafts live?", options: [{ label: "Server", description: "Syncs" }, { label: "Device" }] },
+    { header: "Kinds", question: "Which kinds?", multiSelect: true, options: [{ label: "Notes" }, { label: "Mail" }, { label: "Tasks" }] },
+    { header: "Limit", question: "How many?", options: ["10", "20"] },
+    { question: "What name?" },
+  ]), [
+    "The plan: move drafts.\n\n" + questionBlock([{ header: "Plan", question: "Go ahead?", options: ["Yes", "Change it"] }]),
+    "Shipped it.",
+  ]);
+  const forms: acp.CreateElicitationRequest[] = [];
+  const answers = [
+    { q1: "Server", q2: ["Notes", "Mail"], q3__other: "15" },
+    { q1: "Yes" },
+  ];
+  const client = await connect(t, "claude", cwd, cloud.env, (request) => {
+    forms.push(request);
+    return { action: "accept", content: answers[forms.length - 1] };
+  });
+  const { sessionId } = await client.newSession();
+  assert.deepEqual(await client.prompt(sessionId, "watch session_Test123"), { stopReason: "end_turn" });
+
+  assert.equal(forms.length, 2);
+  assert.deepEqual((forms[0] as { requestedSchema: unknown }).requestedSchema, {
+    type: "object",
+    properties: {
+      q1: {
+        type: "string",
+        title: "Storage",
+        description: "Where should drafts live?",
+        oneOf: [{ const: "Server", title: "Server", description: "Syncs" }, { const: "Device", title: "Device" }],
+      },
+      q1__other: { type: "string", title: "Other", description: "Your own answer" },
+      q2: {
+        type: "array",
+        title: "Kinds",
+        description: "Which kinds?",
+        items: { anyOf: [{ const: "Notes", title: "Notes" }, { const: "Mail", title: "Mail" }, { const: "Tasks", title: "Tasks" }] },
+      },
+      q3: { type: "string", title: "Limit", description: "How many?", oneOf: [{ const: "10", title: "10" }, { const: "20", title: "20" }] },
+      q3__other: { type: "string", title: "Other", description: "Your own answer" },
+      q4: { type: "string", title: "Question 4", description: "What name?" },
+    },
+  });
+  assert.deepEqual(await cloud.sent(), [
+    "Answers to your questions:\n" +
+      "- Where should drafts live?\n  Server\n" +
+      "- Which kinds?\n  Notes, Mail\n" +
+      "- How many?\n  15\n" +
+      "- What name?\n  No answer. Choose yourself and say what you chose.",
+    "Answers to your questions:\n- Go ahead?\n  Yes",
+  ]);
+  const text = client.text.join("");
+  assert.match(text, /\*\*Where should drafts live\?\*\*\n- Server: Syncs\n- Device/);
+  assert.match(text, /The plan: move drafts\.[\s\S]*Shipped it\./);
+  assert.doesNotMatch(text, /```question|waiting for this answer/);
+  await client.close();
+});
+
+test("an unanswered question ends the turn and a plain reply continues the session", {
+  timeout: 30_000,
+}, async (t) => {
+  const question = questionBlock([{ question: "Where should drafts live?", options: ["Server", "Device"] }]);
+  const cases: Array<[string, AnswerForm | undefined]> = [
+    ["dismissed", () => ({ action: "cancel" })],
+    ["failed", () => { throw new Error("The form broke"); }],
+    ["unsupported", undefined],
+  ];
+  for (const [name, answerForm] of cases) {
+    const cwd = await workspace(t);
+    const cloud = await askingSession(cwd, question, ["Stored on the server."]);
+    const client = await connect(t, "claude", cwd, cloud.env, answerForm);
+    const { sessionId } = await client.newSession();
+    await client.prompt(sessionId, "watch session_Test123");
+    assert.match(client.text.join(""), /Where should drafts live[\s\S]*waiting for this answer\. Reply here/, name);
+    assert.deepEqual(await cloud.sent(), [], name);
+
+    await client.prompt(sessionId, "On the server");
+    assert.deepEqual(await cloud.sent(), ["On the server"], name);
+    await client.close();
+  }
+});
+
+test("Stop cancels a turn that is waiting on a question", { timeout: 20_000 }, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, questionBlock([{ question: "Where?" }]));
+  let opened = (): void => {};
+  const open = new Promise<void>((resolve) => { opened = resolve; });
+  const client = await connect(t, "claude", cwd, cloud.env, () => {
+    opened();
+    return new Promise(() => {});
+  });
+  const { sessionId } = await client.newSession();
+  const running = client.prompt(sessionId, "watch session_Test123");
+  await open;
+  await client.cancel(sessionId);
+  assert.deepEqual(await running, { stopReason: "cancelled" });
+  assert.deepEqual(await cloud.sent(), []);
   await client.close();
 });
 

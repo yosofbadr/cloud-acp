@@ -19,8 +19,12 @@ Cloud sessions clone from GitHub, so any commit the task depends on must be push
 3. While the cloud session runs:
    - `cloud-acp` creates an isolated `claude/acp-*` branch from `origin`.
    - Tool calls, thinking, and screenshots stream directly into the nested child thread.
-   - Any permission request on the cloud VM surfaces as a native Allow/Deny card in T3 Code when hooks are enabled.
+   - The session runs in auto permission mode. Its questions and plans open as a question card in the child thread and wake you. Read the card with `t3_pending_request` and answer it when the brief or the user's words settle it. Otherwise ask the user, who can also answer on the card. The session continues with the answer. If the card was dismissed, reply in the child thread. Decisions you put in the brief save that round trip.
+   - With hooks enabled, a permission request still surfaces as a native Allow/Deny card in T3 Code.
    - When the cloud session finishes, T3 Code wakes this parent thread automatically with the child's final summary.
+
+4. Launch from the project or worktree of the repository the task changes. A folder outside a GitHub checkout is refused.
+5. A child that ends with **Not finished: the cloud session is held on a request** is yours to resolve in the same turn. A message can't answer the request, because it waits behind it. If the brief can settle the request, start a replacement with that answer in it. If the request needs the user's approval, give them the link and say what it asks for, then send `/watch` to the child after they answer.
 
 ## 3. Follow up or bring the branch back
 

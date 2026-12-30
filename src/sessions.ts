@@ -16,6 +16,7 @@ export interface SessionRecord {
   repo?: string | null;
   branch?: string | null;
   baseRef?: string | null;
+  unattended?: boolean;
   vmSessionId?: string | null;
   url?: string | null;
   selectedModel?: string;

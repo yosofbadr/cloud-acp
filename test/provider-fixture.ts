@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
@@ -44,13 +45,45 @@ if (args[0] === "auth" && args[1] === "login") {
   }
 } else if (args[0] === "--cloud") {
   assert.equal(process.stdout.isTTY, true);
-  if (args[1] === "Task:\nUntrusted workspace") {
+  const attempt = process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG
+    ? (await readFile(process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG, "utf8").catch(() => "")).split("\n").length
+    : 0;
+  if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG) {
+    await appendFile(process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG, "launch\n", "utf8");
+  }
+  if (attempt > 0 && attempt <= Number(process.env.CLOUD_ACP_FIXTURE_LAUNCH_TIMEOUTS || 0)) {
+    if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_ACCEPTED === "1") {
+      if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_PUSHES === "1") {
+        execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "cloud work"]);
+        execFileSync("git", ["push", "-q", "origin", "HEAD"], { stdio: "ignore" });
+      }
+      await writeFile(process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE!, JSON.stringify({
+        session: {
+          id: claudeId,
+          title: "Accepted late",
+          status: "idle",
+          lifecycle_status: "active",
+          worker_status: "idle",
+          environment_kind: "anthropic_cloud",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        entries: [
+          { type: "user", uuid: "l1", message: { role: "user", content: args[1] } },
+          { type: "assistant", uuid: "l2", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "Late session finished." }] } },
+        ],
+      }), "utf8");
+    }
+    console.error("Error: Cloud session create failed: timeout of 15000ms exceeded");
+    process.exitCode = 1;
+  } else if (args[1].startsWith("Task:\nUntrusted workspace\n\n")) {
     console.log("Quick\x1b[8Gsafety\x1b[15Gcheck: Is this a project you created or one you trust?");
   } else if (process.env.CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS === "1") {
     console.log("CLAUDE_ARGS:" + JSON.stringify(args));
     console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");
   } else {
-    assert.deepEqual(args, ["--cloud", "Task:\nFirst Claude prompt", "-n", "First Claude prompt"]);
+    assert.match(args[1], /^Task:\nFirst Claude prompt\n\n\(A coordinating agent started this session\./);
+    assert.deepEqual([args[0], ...args.slice(2)], ["--cloud", "--permission-mode", "auto", "-n", "First Claude prompt"]);
     console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");
   }
 } else if (args.includes("--teleport")) {
@@ -158,6 +191,8 @@ if (args[0] === "auth" && args[1] === "login") {
       effort_level?: string;
       updated_at: string;
       last_event_at?: string;
+      created_at?: string;
+      summary?: { needs_action?: string };
     }
     const defaultSessions: FixtureSession[] = [
       {
@@ -240,7 +275,8 @@ if (args[0] === "auth" && args[1] === "login") {
         if (req.subtype === "initialize") {
           respond(reqId, "success", { ok: true });
         } else if (req.subtype === "list_cloud_sessions") {
-          const all: FixtureSession[] = process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
+          const listed = (await readDynamicState())?.session;
+          const all: FixtureSession[] = listed ? [listed] : process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS
             ? (JSON.parse(process.env.CLOUD_ACP_FIXTURE_CLOUD_SESSIONS) as FixtureSession[])
             : defaultSessions;
           if (!req.cursor && all.length > 2) {
@@ -312,6 +348,20 @@ if (args[0] === "auth" && args[1] === "login") {
   assert.deepEqual(args, ["-p", "--cloud", claudeId, "--output-format", "json"]);
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
-  assert.equal(input, "--follow-up");
+  const stateFile = process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE;
+  if (stateFile) {
+    const state = JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; replies?: string[]; sent?: string[] };
+    const sent = [...(state.sent ?? []), input];
+    const [reply = "Done.", ...replies] = state.replies ?? [];
+    const entries = [
+      ...state.entries,
+      { type: "user", uuid: `sent-${sent.length}`, message: { role: "user", content: input } },
+      { type: "assistant", uuid: `reply-${sent.length}`, message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: reply }] } },
+    ];
+    await writeFile(`${stateFile}.next`, JSON.stringify({ ...state, entries, replies, sent }), "utf8");
+    await rename(`${stateFile}.next`, stateFile);
+  } else {
+    assert.equal(input, "--follow-up");
+  }
   console.log(JSON.stringify({ ok: true, session_id: claudeId }));
 }
