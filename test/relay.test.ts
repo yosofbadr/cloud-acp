@@ -387,7 +387,7 @@ test("relay /internal/cloud-rpc shares one persistent claude RPC process, coales
     CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
     CLOUD_ACP_FIXTURE_RPC_SPAWN_LOG: spawnLog,
     CLOUD_ACP_FIXTURE_RPC_CALL_LOG: callLog,
-    CLOUD_ACP_FIXTURE_RPC_DELAY_MS: "80",
+    CLOUD_ACP_FIXTURE_RPC_DELAY_MS: "500",
   };
   const relay = createRelayServer({
     secret,
