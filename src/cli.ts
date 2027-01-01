@@ -59,7 +59,7 @@ import {
 } from "./t3-sync.js";
 
 const execFile = promisify(execFileCallback);
-const version = "0.5.2";
+const version = "0.5.4";
 const usage = `Usage:
   cloud-acp <codex|claude> [--login]               Run as an ACP agent over stdio (or run interactive CLI login)
   cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
