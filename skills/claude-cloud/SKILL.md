@@ -29,7 +29,7 @@ Cloud sessions clone from GitHub, so any commit the task depends on must be push
 ## 3. Follow up or bring the branch back
 
 - To ask the cloud session for revisions, send a message to the child thread with `t3_thread_send`.
-- To inspect and land its branch locally, fetch the branch printed in the child thread (`git fetch origin <branch>`), review `git diff origin/<base>...origin/<branch>`, run any local-only checks, merge/land by the repo's rules, and delete the temporary remote branch.
+- To inspect and land its branch locally, fetch the branch printed in the child thread (`git fetch origin <branch>`), review `git diff origin/<base>...origin/<branch>`, run any local-only checks, land with `git merge --squash` (or re-author under your own git identity if you don't want the cloud VM's `Claude <noreply@anthropic.com>` author on `main`), and delete the temporary remote branch.
 
 ## 4. Watching existing or CI cloud sessions
 
