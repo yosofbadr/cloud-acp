@@ -646,6 +646,7 @@ test("Stop cancels a launch that is waiting for trust", { timeout: 30_000, skip:
 test("initialize advertises ACP Terminal Auth when supported and --login delegates to the CLI", {
   timeout: 10_000,
 }, async (t) => {
+  const pkgVersion = (JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
   const cwd = await workspace(t);
 
   for (const [provider, expectedId, expectedLoginOutput] of [
@@ -663,7 +664,7 @@ test("initialize advertises ACP Terminal Auth when supported and --login delegat
     });
     t.after(() => child.kill());
 
-    const initLine = new Promise<{ result?: { authMethods?: Array<{ id: string; type?: string; args?: string[]; _meta?: Record<string, unknown> }> } }>((resolve, reject) => {
+    const initLine = new Promise<{ result?: { agentInfo?: { version?: string }; authMethods?: Array<{ id: string; type?: string; args?: string[]; _meta?: Record<string, unknown> }> } }>((resolve, reject) => {
       let buf = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
@@ -692,6 +693,8 @@ test("initialize advertises ACP Terminal Auth when supported and --login delegat
     const response = await initLine;
     child.stdin.end();
     assert.deepEqual(await once(child, "exit"), [0, null]);
+
+    assert.equal(response.result?.agentInfo?.version, pkgVersion);
 
     const methods = response.result?.authMethods || [];
     assert.equal(methods.length, 1);

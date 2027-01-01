@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFile as execFileCallback, spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -59,7 +60,7 @@ import {
 } from "./t3-sync.js";
 
 const execFile = promisify(execFileCallback);
-const version = "0.5.4";
+const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const usage = `Usage:
   cloud-acp <codex|claude> [--login]               Run as an ACP agent over stdio (or run interactive CLI login)
   cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
