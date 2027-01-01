@@ -1,10 +1,10 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { promisify, stripVTControlCharacters } from "node:util";
+import { promisify } from "node:util";
 import type {
   CreateElicitationResponse,
   ElicitationSchema,
@@ -51,6 +51,13 @@ import {
   type CloudQuestion,
 } from "./questions.js";
 import type { SessionRecord, Sessions } from "./sessions.js";
+import {
+  WorkspaceTrustRequiredError,
+  readableTerminalText,
+  resolveTrustFolders,
+  saveWorkspaceTrust,
+  showsTrustPrompt,
+} from "./workspace-trust.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -104,7 +111,13 @@ async function run(
   args: string[],
   turn: ProviderTurn,
   onLine: (line: string) => Promise<void> | void,
-  { input, timeout, interrupt = "SIGINT" }: { input?: string; timeout?: number; interrupt?: NodeJS.Signals } = {},
+  { input, timeout, interrupt = "SIGINT", onOutput }: {
+    input?: string;
+    timeout?: number;
+    interrupt?: NodeJS.Signals;
+    /** Sees output before its line ends. Throwing stops the command. */
+    onOutput?: (chunk: string) => void;
+  } = {},
 ): Promise<RunResult> {
   turn.signal.throwIfAborted();
   const child = spawn(command, args, {
@@ -146,12 +159,22 @@ async function run(
     });
     child.once("close", (code, signal) => resolve({ code, signal }));
   });
+  const rejected = new Promise<never>((_, reject) => {
+    if (!onOutput) return;
+    stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      try {
+        onOutput(chunk);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
   const read = async (): Promise<void> => {
     const lines = createInterface({ input: stdout, crlfDelay: Infinity });
     for await (const line of lines) await onLine(line);
   };
   try {
-    const [{ code, signal }] = await Promise.all([exit, read()]);
+    const [{ code, signal }] = await Promise.race([Promise.all([exit, read()]), rejected]);
     turn.signal.throwIfAborted();
     return { code, signal, stderr: stderr.trim(), timedOut };
   } catch (error) {
@@ -1395,6 +1418,7 @@ const networkErrorPattern =
   /timeout of \d+ms exceeded|timed? ?out|ETIMEDOUT|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|network error|fetch failed|could not resolve host|connection (?:reset|refused|closed)|early EOF|status code (?:429|5\d\d)|could not be read right now/i;
 
 function isNetworkError(error: unknown): boolean {
+  if (error instanceof WorkspaceTrustRequiredError) return false;
   if (error instanceof Error && "killed" in error && error.killed === true) return true;
   return networkErrorPattern.test(error instanceof Error ? error.message : String(error));
 }
@@ -1486,6 +1510,55 @@ async function requireGitHubCheckout(cwd: string): Promise<void> {
     `No cloud session was started: ${cwd} is not a GitHub checkout, so the session would have no code to work on.` +
     `${hint} Start it from the project or worktree of the repository it should change.`,
   );
+}
+
+async function requestWorkspaceTrust(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
+  const folders = await resolveTrustFolders(turn.cwd);
+  const required = new WorkspaceTrustRequiredError(folders.display);
+  if (!turn.requestPermission) throw required;
+
+  const toolCall = {
+    toolCallId: `trust_${randomUUID()}`,
+    title: `Trust folder in Claude Code: ${folders.display}`,
+    kind: "other" as const,
+    status: "pending" as const,
+    rawInput: {
+      folder: folders.display,
+      reason: "Claude Code requires trusting this folder before starting a cloud session (files in trusted folders can run code without asking).",
+    },
+  };
+  await turn.emitUpdate({ sessionUpdate: "tool_call", ...toolCall });
+  let stopWaiting = (): void => {};
+  let trusted = false;
+  try {
+    const stopped = new Promise<null>((resolve) => {
+      stopWaiting = () => resolve(null);
+      turn.signal.addEventListener("abort", stopWaiting, { once: true });
+      if (turn.signal.aborted) stopWaiting();
+    });
+    // A client without approval cards rejects the request, which counts as no approval.
+    const response = await Promise.race([
+      turn.requestPermission({
+        toolCall,
+        options: [
+          { optionId: "trust_folder", name: "Trust this folder", kind: "allow_always" },
+          { optionId: "cancel", name: "Cancel", kind: "reject_once" },
+        ],
+      }).catch(() => null),
+      stopped,
+    ]);
+    turn.signal.throwIfAborted();
+    if (response?.outcome.outcome !== "selected" || response.outcome.optionId !== "trust_folder") throw required;
+    await saveWorkspaceTrust(folders, env);
+    trusted = true;
+  } finally {
+    turn.signal.removeEventListener("abort", stopWaiting);
+    await turn.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: toolCall.toolCallId,
+      status: trusted ? "completed" : "failed",
+    });
+  }
 }
 
 async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
@@ -1602,20 +1675,28 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
   };
   const launch = async (): Promise<string> => {
     let output = "";
+    let screen = "";
     const result = await run(
       pty.command,
       pty.args,
       launchTurn,
       async (line) => {
-        const clean = stripVTControlCharacters(line).trim();
-        if (!sessionId && /Quick\s*safety\s*check|Trust this (?:repository|folder)/i.test(clean)) {
-          throw new Error("Claude Code requires workspace trust. Open Claude Code in this checkout and review its trust prompt before retrying.");
-        }
+        const clean = readableTerminalText(line).trim();
         output = (output + "\n" + clean).slice(-4000);
         const id = clean.match(claudeSessionIdInOutput)?.[1];
         if (!sessionId && id) await adopt(id);
       },
-      { timeout: 120_000, interrupt: "SIGTERM" },
+      {
+        timeout: 120_000,
+        interrupt: "SIGTERM",
+        // The prompt waits for a key, so its last line may never end.
+        onOutput: (chunk) => {
+          if (sessionId) return;
+          screen = (screen + chunk).slice(-8000);
+          if (claudeSessionIdInOutput.test(readableTerminalText(screen))) return;
+          if (showsTrustPrompt(screen, launchName)) throw new WorkspaceTrustRequiredError(turn.cwd);
+        },
+      },
     );
     if (!sessionId) requireSuccess(result, false, output.trim(), "Claude Cloud launch");
     return sessionId!;
@@ -1623,7 +1704,7 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
   try {
     const startedAt = Date.now();
     let reportedRetry = false;
-    const launchedId = await retryNetwork(launch, {
+    const launchWithRetries = (): Promise<string> => retryNetwork(launch, {
       signal: turn.signal,
       budgetMs: launchBudgetMs(env),
       // The create call can time out here after the service accepted it, so look before starting another.
@@ -1634,6 +1715,14 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
         }
         return isolated ? findLaunchedSession(isolated.branch, startedAt, env, turn.signal) : null;
       },
+    });
+    const launchedId = await launchWithRetries().catch(async (error: unknown) => {
+      if (!(error instanceof WorkspaceTrustRequiredError)) throw error;
+      await requestWorkspaceTrust(turn, env);
+      return launchWithRetries().catch(async (retryError: unknown) => {
+        if (!(retryError instanceof WorkspaceTrustRequiredError)) throw retryError;
+        throw new WorkspaceTrustRequiredError((await resolveTrustFolders(turn.cwd)).display);
+      });
     });
     if (!sessionId) await adopt(launchedId);
   } finally {

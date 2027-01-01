@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -9,7 +9,9 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
+import { readableTerminalText, resolveTrustFolders, saveWorkspaceTrust, showsTrustPrompt } from "../dist/workspace-trust.js";
 
+const hasPtyLaunch = process.platform === "darwin" || process.platform === "linux";
 const execFile = promisify(execFileCallback);
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const fixture = fileURLToPath(new URL("./provider-fixture.js", import.meta.url));
@@ -22,12 +24,15 @@ async function workspace(t: TestContext): Promise<string> {
 
 type AnswerForm = (request: acp.CreateElicitationRequest) => acp.CreateElicitationResponse | Promise<acp.CreateElicitationResponse>;
 
+type AnswerPermission = (request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
+
 async function connect(
   t: TestContext,
   provider: "codex" | "claude",
   cwd: string,
   env: NodeJS.ProcessEnv = {},
   answerForm?: AnswerForm,
+  answerPermission?: AnswerPermission,
 ) {
   const child = spawn(process.execPath, [cli, provider], {
     env: {
@@ -44,8 +49,12 @@ async function connect(
   const done = once(child, "exit");
   const text: string[] = [];
   const onChunk = new Set<(chunk: string) => void>();
-  const connection = acp.client({ name: "cloud-acp-test" })
+  const toolUpdates: acp.SessionUpdate[] = [];
+  const app = acp.client({ name: "cloud-acp-test" });
+  if (answerPermission) app.onRequest("session/request_permission", ({ params }) => answerPermission(params));
+  const connection = app
     .onNotification("session/update", ({ params }) => {
+      if (params.update.sessionUpdate.startsWith("tool_call")) toolUpdates.push(params.update);
       if (params.update.sessionUpdate === "agent_message_chunk" && params.update.content.type === "text") {
         text.push(params.update.content.text);
         for (const listener of onChunk) listener(params.update.content.text);
@@ -69,6 +78,7 @@ async function connect(
 
   return {
     text,
+    toolUpdates,
     onChunk,
     agent: connection.agent,
     newSession: () => connection.agent.request("session/new", { cwd, mcpServers: [] }),
@@ -124,7 +134,7 @@ test("an active Codex prompt rejects overlap and can be cancelled", { timeout: 1
 
 test("Claude starts in a PTY and queues a follow-up on the same session", {
   timeout: 10_000,
-  skip: process.platform !== "darwin",
+  skip: !hasPtyLaunch,
 }, async (t) => {
   const client = await connect(t, "claude", await workspace(t));
   const { sessionId } = await client.newSession();
@@ -157,7 +167,7 @@ async function githubCheckout(t: TestContext): Promise<string> {
 
 test("Claude launch retries when the create call times out", {
   timeout: 20_000,
-  skip: process.platform !== "darwin",
+  skip: !hasPtyLaunch,
 }, async (t) => {
   const cwd = await workspace(t);
   const log = join(cwd, "launches");
@@ -177,7 +187,7 @@ test("Claude launch retries when the create call times out", {
 
 for (const pushes of [false, true]) test(`Claude launch adopts a session created before the call timed out and reports ${pushes ? "its pushed branch" : "that nothing was pushed"}`, {
   timeout: 20_000,
-  skip: process.platform !== "darwin",
+  skip: !hasPtyLaunch,
 }, async (t) => {
   const repo = await githubCheckout(t);
   const root = join(repo, "..");
@@ -219,7 +229,7 @@ test("Claude refuses to launch outside a GitHub checkout and names the ones insi
 
 test("Claude launches from a folder inside a GitHub checkout", {
   timeout: 10_000,
-  skip: process.platform !== "darwin",
+  skip: !hasPtyLaunch,
 }, async (t) => {
   const inside = join(await githubCheckout(t), "packages", "app");
   await mkdir(inside, { recursive: true });
@@ -420,13 +430,216 @@ test("Stop cancels a turn that is waiting on a question", { timeout: 20_000 }, a
 
 test("Claude reports an untrusted workspace before creating a session", {
   timeout: 10_000,
-  skip: process.platform !== "darwin",
+  skip: !hasPtyLaunch,
 }, async (t) => {
   const cwd = await workspace(t);
   const client = await connect(t, "claude", cwd);
   const { sessionId } = await client.newSession();
   await assert.rejects(client.prompt(sessionId, "Untrusted workspace"), /Claude Code requires workspace trust/);
   assert.deepEqual(await client.agent.request("session/list", { cwd }), { sessions: [] });
+  await client.close();
+});
+
+test("trust prompt detection survives cursor positioning and ignores the session name", () => {
+  for (const prompt of [
+    "Trust\x1b[7Gthis\x1b[12Gfolder?",
+    "Trust\x1b[1Cthis\x1b[Crepository?",
+    "\x1b[1mQuick\x1b[8Gsafety\x1b[15Gcheck:\x1b[0m",
+    "1.\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder",
+    "Do you trust the files\r\nin this folder?",
+  ]) assert.ok(showsTrustPrompt(prompt), JSON.stringify(prompt));
+  assert.equal(readableTerminalText("Trust\x1b[7Gthis\x1b[12Gfolder?"), "Trust this folder?");
+
+  const name = "Fix the Trust this folder prompt";
+  assert.equal(showsTrustPrompt(`Created cloud session: ${name}`, name), false);
+  assert.ok(showsTrustPrompt(`${name}\r\nQuick safety check`, name));
+});
+
+test("saving workspace trust keeps the file's mode, its symlink and other projects", async (t) => {
+  const root = await workspace(t);
+  const config = join(root, "config");
+  await mkdir(config);
+  const target = join(root, "dotfile.json");
+  await writeFile(target, JSON.stringify({ projects: { "/other": { a: 1 } } }));
+  await chmod(target, 0o640);
+  await symlink(target, join(config, ".claude.json"));
+  await saveWorkspaceTrust({ display: "/repo", paths: ["/repo", "/tree"] }, { CLAUDE_CONFIG_DIR: config });
+  assert.deepEqual(JSON.parse(await readFile(target, "utf8")), {
+    projects: { "/other": { a: 1 }, "/repo": { hasTrustDialogAccepted: true }, "/tree": { hasTrustDialogAccepted: true } },
+  });
+  assert.equal((await stat(target)).mode & 0o777, 0o640);
+  assert.equal(await realpath(join(config, ".claude.json")), await realpath(target));
+
+  const fresh = join(root, "fresh");
+  await saveWorkspaceTrust({ display: "/repo", paths: ["/repo"] }, { CLAUDE_CONFIG_DIR: fresh });
+  assert.equal((await stat(join(fresh, ".claude.json"))).mode & 0o777, 0o600);
+  assert.deepEqual(await readdir(fresh), [".claude.json"]);
+
+  for (const invalid of ["[]", "null", "", '{"projects":[]}', '{"projects":{"/repo":"x"}}']) {
+    await writeFile(target, invalid);
+    await assert.rejects(
+      saveWorkspaceTrust({ display: "/repo", paths: ["/repo"] }, { CLAUDE_CONFIG_DIR: config }),
+      /left unchanged.*Run `claude` in \/repo once/,
+    );
+    assert.equal(await readFile(target, "utf8"), invalid);
+  }
+});
+
+test("trust covers the folder itself outside git", async (t) => {
+  const folder = await realpath(await workspace(t));
+  assert.deepEqual(await resolveTrustFolders(folder), { display: folder, paths: [folder] });
+});
+
+async function untrustedWorktree(t: TestContext, config: string | undefined, env: NodeJS.ProcessEnv = {}) {
+  const repo = await realpath(await githubCheckout(t));
+  const root = join(repo, "..");
+  const worktree = join(root, "linked");
+  await execFile("git", ["-C", repo, "worktree", "add", "-q", "-b", "linked", worktree]);
+  const configDir = join(root, "config");
+  const configFile = join(configDir, ".claude.json");
+  const log = join(root, "prompts");
+  await mkdir(configDir);
+  if (config !== undefined) await writeFile(configFile, config);
+  return {
+    repo,
+    worktree,
+    configFile,
+    /** Process IDs of the launches that stopped at the trust prompt. */
+    prompts: async () => (await readFile(log, "utf8")).trim().split("\n").map(Number),
+    env: {
+      CLOUD_ACP_STATE_DIR: join(root, "state"),
+      CLOUD_ACP_ALLOW_NO_REPO: "",
+      CLOUD_ACP_WAIT_REPLY: "0",
+      CLAUDE_CONFIG_DIR: configDir,
+      CLOUD_ACP_FIXTURE_TRUST: "config",
+      CLOUD_ACP_FIXTURE_TRUST_LOG: log,
+      ...env,
+    },
+  };
+}
+
+const choose = (optionId: string): acp.RequestPermissionResponse => ({ outcome: { outcome: "selected", optionId } });
+
+async function assertStopped(pids: number[]): Promise<void> {
+  for (const pid of pids) {
+    for (let tries = 0; ; tries += 1) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        break;
+      }
+      assert.ok(tries < 40, `Launch ${pid} is still running`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+test("approving the trust card records the checkout and its worktree, then launches", {
+  timeout: 30_000,
+  skip: !hasPtyLaunch,
+}, async (t) => {
+  const setup = await untrustedWorktree(t, undefined, { CLOUD_ACP_AUTO_BRANCH: "1" });
+  await writeFile(setup.configFile, JSON.stringify({
+    numStartups: 7,
+    projects: { "/other": { hasTrustDialogAccepted: false }, [setup.repo]: { allowedTools: ["Bash"], hasTrustDialogAccepted: false } },
+  }));
+  const requests: acp.RequestPermissionRequest[] = [];
+  const client = await connect(t, "claude", setup.worktree, setup.env, undefined, (request) => {
+    requests.push(request);
+    return choose("trust_folder");
+  });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "First Claude prompt");
+
+  assert.match(client.text.join(""), /Started a Claude Cloud session\. https:\/\/claude\.ai\/code\/session_Test123/);
+  assert.deepEqual(JSON.parse(await readFile(setup.configFile, "utf8")), {
+    numStartups: 7,
+    projects: {
+      "/other": { hasTrustDialogAccepted: false },
+      [setup.repo]: { allowedTools: ["Bash"], hasTrustDialogAccepted: true },
+      [setup.worktree]: { hasTrustDialogAccepted: true },
+    },
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].toolCall.title, `Trust folder in Claude Code: ${setup.repo}`);
+  assert.equal((requests[0].toolCall.rawInput as { folder: string }).folder, setup.repo);
+  assert.deepEqual(requests[0].options.map(({ optionId, kind }) => [optionId, kind]), [["trust_folder", "allow_always"], ["cancel", "reject_once"]]);
+  assert.deepEqual(client.toolUpdates.map((update) => "status" in update && update.status), ["pending", "completed"]);
+  const pids = await setup.prompts();
+  assert.equal(pids.length, 1);
+  await assertStopped(pids);
+  await client.close();
+});
+
+const actionable = /Claude Code requires workspace trust for \S*demo-repo\. Run `claude` in that folder once/;
+const existing = '{"numStartups": 7}';
+const untrustedFailures: Record<string, {
+  answer?: AnswerPermission;
+  config?: string;
+  env?: NodeJS.ProcessEnv;
+  error: RegExp;
+  launches: number;
+  saved?: boolean;
+}> = {
+  "choosing Cancel": { answer: () => choose("cancel"), error: actionable, launches: 1 },
+  "dismissing the card": { answer: () => ({ outcome: { outcome: "cancelled" } }), error: actionable, launches: 1 },
+  "a client without approval cards": { error: actionable, launches: 1 },
+  "a corrupt config": {
+    answer: () => choose("trust_folder"),
+    config: "{ not json",
+    error: /is not valid JSON and was left unchanged\. Run `claude` in \S*demo-repo once/,
+    launches: 1,
+  },
+  "a trust prompt that returns after approval": {
+    answer: () => choose("trust_folder"),
+    env: { CLOUD_ACP_FIXTURE_TRUST: "never" },
+    error: actionable,
+    launches: 2,
+    saved: true,
+  },
+};
+
+test("an untrusted launch fails at once unless the user approves and Claude Code accepts it", {
+  timeout: 60_000,
+  skip: !hasPtyLaunch,
+  concurrency: true,
+}, async (t) => {
+  await Promise.all(Object.entries(untrustedFailures).map(([name, options]) => t.test(name, async (t) => {
+    const config = options.config ?? existing;
+    const setup = await untrustedWorktree(t, config, options.env);
+    let asked = 0;
+    const { answer } = options;
+    const client = await connect(t, "claude", setup.worktree, setup.env, undefined, answer && ((request) => {
+      asked += 1;
+      return answer(request);
+    }));
+    const { sessionId } = await client.newSession();
+    await assert.rejects(client.prompt(sessionId, "First Claude prompt"), options.error);
+
+    assert.equal(asked, answer ? 1 : 0);
+    if (!options.saved) assert.equal(await readFile(setup.configFile, "utf8"), config);
+    assert.deepEqual(client.toolUpdates.map((update) => "status" in update && update.status), ["pending", options.saved ? "completed" : "failed"]);
+    const pids = await setup.prompts();
+    assert.equal(pids.length, options.launches);
+    await assertStopped(pids);
+    await client.close();
+  })));
+});
+
+test("Stop cancels a launch that is waiting for trust", { timeout: 30_000, skip: !hasPtyLaunch }, async (t) => {
+  const setup = await untrustedWorktree(t, existing);
+  let opened = (): void => {};
+  const open = new Promise<void>((resolve) => { opened = resolve; });
+  const client = await connect(t, "claude", setup.worktree, setup.env, undefined, () => {
+    opened();
+    return new Promise(() => {});
+  });
+  const { sessionId } = await client.newSession();
+  const running = client.prompt(sessionId, "First Claude prompt");
+  await open;
+  await client.cancel(sessionId);
+  assert.deepEqual(await running, { stopReason: "cancelled" });
+  assert.equal(await readFile(setup.configFile, "utf8"), existing);
   await client.close();
 });
 

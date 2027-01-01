@@ -3,12 +3,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { appendFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
 const claudeId = "session_Test123";
 const args = process.argv.slice(2);
+
+async function workspaceTrusted(): Promise<boolean> {
+  if (process.env.CLOUD_ACP_FIXTURE_TRUST === "never") return false;
+  const config = await readFile(join(process.env.CLAUDE_CONFIG_DIR!, ".claude.json"), "utf8").then(JSON.parse).catch(() => ({}));
+  const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+  return config.projects?.[await realpath(dirname(commonDir))]?.hasTrustDialogAccepted === true;
+}
 
 if (args[0] === "auth" && args[1] === "login") {
   console.log("fixture claude auth login ok");
@@ -51,7 +58,12 @@ if (args[0] === "auth" && args[1] === "login") {
   if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG) {
     await appendFile(process.env.CLOUD_ACP_FIXTURE_LAUNCH_LOG, "launch\n", "utf8");
   }
-  if (attempt > 0 && attempt <= Number(process.env.CLOUD_ACP_FIXTURE_LAUNCH_TIMEOUTS || 0)) {
+  if (process.env.CLOUD_ACP_FIXTURE_TRUST && !(await workspaceTrusted())) {
+    await appendFile(process.env.CLOUD_ACP_FIXTURE_TRUST_LOG!, `${process.pid}\n`, "utf8");
+    // Like the real prompt: words placed by column, no final newline, and a wait for a key.
+    process.stdout.write("\x1b[2J\x1b[1GTrust\x1b[7Gthis\x1b[12Gfolder?");
+    await new Promise((resolve) => setTimeout(resolve, 60_000));
+  } else if (attempt > 0 && attempt <= Number(process.env.CLOUD_ACP_FIXTURE_LAUNCH_TIMEOUTS || 0)) {
     if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_ACCEPTED === "1") {
       if (process.env.CLOUD_ACP_FIXTURE_LAUNCH_PUSHES === "1") {
         execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "cloud work"]);
