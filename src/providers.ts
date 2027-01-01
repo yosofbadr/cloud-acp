@@ -1608,7 +1608,7 @@ async function claude(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>
       launchTurn,
       async (line) => {
         const clean = stripVTControlCharacters(line).trim();
-        if (!sessionId && /Quick\s*safety\s*check|Trust this (?:repository|folder)/i.test(clean)) {
+        if (!sessionId && /Quick\s*safety\s*check|Trust\s*this\s*(?:repository|folder)/i.test(clean)) {
           throw new Error("Claude Code requires workspace trust. Open Claude Code in this checkout and review its trust prompt before retrying.");
         }
         output = (output + "\n" + clean).slice(-4000);

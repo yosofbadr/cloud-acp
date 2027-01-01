@@ -78,6 +78,8 @@ if (args[0] === "auth" && args[1] === "login") {
     process.exitCode = 1;
   } else if (args[1].startsWith("Task:\nUntrusted workspace\n\n")) {
     console.log("Quick\x1b[8Gsafety\x1b[15Gcheck: Is this a project you created or one you trust?");
+  } else if (args[1].startsWith("Task:\nUntrusted folder\n\n")) {
+    console.log("Trust\x1b[8Gthis\x1b[13Gfolder?");
   } else if (process.env.CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS === "1") {
     console.log("CLAUDE_ARGS:" + JSON.stringify(args));
     console.log("\x1b[32mView:\x1b[0m https://claude.ai/code/" + claudeId + "?from=cli");

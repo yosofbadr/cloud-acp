@@ -426,6 +426,7 @@ test("Claude reports an untrusted workspace before creating a session", {
   const client = await connect(t, "claude", cwd);
   const { sessionId } = await client.newSession();
   await assert.rejects(client.prompt(sessionId, "Untrusted workspace"), /Claude Code requires workspace trust/);
+  await assert.rejects(client.prompt(sessionId, "Untrusted folder"), /Claude Code requires workspace trust/);
   assert.deepEqual(await client.agent.request("session/list", { cwd }), { sessions: [] });
   await client.close();
 });
