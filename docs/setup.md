@@ -5,7 +5,13 @@
 - **Node.js 22+** on macOS or Linux (Windows works under WSL)
 - **Claude Cloud:** [Claude Code CLI](https://code.claude.com) signed in with `claude auth login` and GitHub connected
 - **Codex Cloud (optional):** Codex CLI build with `codex exec --cloud` signed in with `codex login`
-- **Optional:** `t3` CLI (for `open`, `sync`, `watch-github`), `gh` CLI (for `watch-github`), and `tailscale` or `cloudflared` (for live approvals and sub-second hook streaming)
+- **Cursor Cloud (optional):** `CURSOR_AGENTS_API_KEY` (or `CURSOR_API_KEY`) from your Cursor dashboard
+- **Google Jules (optional):** `JULES_API_KEY` from `jules.google.com/settings` or `@google/jules` CLI (`jules login`)
+- **GitHub Copilot Cloud (optional):** `gh` CLI (v2.80+) signed in with `gh auth login` and a paid Copilot plan
+- **Devin Cloud (optional):** `DEVIN_API_KEY` from Devin settings
+- **Optional:** `t3` CLI (for `open`, `sync`, `watch-github`), `gh` CLI (for `watch-github`), and `tailscale` or `cloudflared` (for Claude Cloud live approvals and sub-second hook streaming)
+
+See [providers guide](providers.md) for per-provider environment variables and capabilities.
 
 ## Automated setup (T3 Code)
 
@@ -14,7 +20,7 @@ npm install -g cloud-acp
 cloud-acp setup --install
 ```
 
-Pass `--codex` to also register **Codex Cloud** as a separate entry in T3 Code.
+Pass `--codex`, `--cursor`, `--jules`, `--copilot`, `--devin`, or `--providers claude,codex,cursor` to register extra providers in T3 Code. API-key providers (`cursor`, `jules`, `devin`) are also detected automatically when their API key is set in your shell; unconfigured providers are never added to your picker.
 
 ![Claude Cloud and Codex Cloud in T3 Code's model picker with effort levels](images/model-picker.webp)
 
