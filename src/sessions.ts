@@ -22,6 +22,8 @@ export interface SessionRecord {
   prUrl?: string | null;
   prNumber?: number | null;
   selectedModel?: string;
+  /** Model the remote session started with, for providers that cannot change it later. */
+  launchModel?: string;
   selectedEffort?: string;
   /** What the cloud session last ran with, so a later pick is sent to it once. */
   appliedModel?: string;

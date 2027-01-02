@@ -885,7 +885,7 @@ async function serve(provider: ProviderName): Promise<void> {
       const session = await sessions.create(validateWorkspace(params));
       return {
         sessionId: session.sessionId,
-        ...impl.buildSessionConfig(session, process.env),
+        ...(await impl.buildSessionConfig(session, process.env)),
       };
     })
     .onRequest("session/list", async ({ params }) => {
@@ -919,7 +919,7 @@ async function serve(provider: ProviderName): Promise<void> {
       // A running turn saves its own record, so the pick goes into that one.
       const session = await (active.get(params.sessionId)?.session ?? getSession(params.sessionId));
       try {
-        const updated = impl.applyConfigOption(session, params.configId, params.value, process.env);
+        const updated = await impl.applyConfigOption(session, params.configId, params.value, process.env);
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
