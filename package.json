@@ -1,7 +1,7 @@
 {
   "name": "cloud-acp",
   "version": "0.5.4",
-  "description": "Agent Client Protocol (ACP) adapter for Claude Code Cloud and Codex Cloud sessions in T3 Code, Zed, and other ACP clients",
+  "description": "Agent Client Protocol (ACP) adapter for Claude Cloud, Codex Cloud, Cursor Cloud, Google Jules, GitHub Copilot Cloud, and Devin Cloud sessions",
   "license": "MIT",
   "author": {
     "name": "Yosof Badr",
@@ -36,6 +36,10 @@
     "claude-cloud",
     "codex",
     "codex-cloud",
+    "cursor-cloud",
+    "google-jules",
+    "github-copilot",
+    "devin",
     "t3-code",
     "zed"
   ],

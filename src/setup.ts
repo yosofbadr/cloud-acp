@@ -6,6 +6,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { HOOK_SCRIPT_REL_PATH } from "./hooks.js";
 import {
+  CLAUDE_ACCENT_COLOR,
+  PROVIDER_NAMES,
+  getProvider,
+  type ProviderName,
+  type ProviderStatus,
+} from "./providers/index.js";
+import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
   defaultRelayStateRoot,
@@ -21,7 +28,7 @@ const execFile = promisify(execFileCallback);
 export const LAUNCHD_LABEL = "dev.cloud-acp.relay";
 export const SYSTEMD_SERVICE = "cloud-acp-relay.service";
 export const DEFAULT_FUNNEL_PORT = 10000;
-export const CLAUDE_ACCENT_COLOR = "#d97757";
+export { CLAUDE_ACCENT_COLOR };
 
 export interface RelayServiceInstallResult {
   platform: NodeJS.Platform;
@@ -44,6 +51,8 @@ export interface ConfigureT3Result {
   settingsPath: string;
   providerId?: string;
   codexProviderId?: string | null;
+  registeredProviders?: Partial<Record<ProviderName, string>>;
+  skippedProviders?: Array<{ provider: ProviderName; reason: string }>;
   created?: boolean;
   reason?: string;
 }
@@ -57,6 +66,7 @@ export interface DoctorCheck {
 export interface DoctorReport {
   ok: boolean;
   checks: DoctorCheck[];
+  providers: ProviderStatus[];
   prunedEmptySessions: number;
   publicUrl: string | null;
 }
@@ -353,8 +363,10 @@ export async function configureT3CodeProvider({
   claudeBin,
   codexBin,
   includeCodex = false,
+  includeProviders,
   relayPort = DEFAULT_RELAY_PORT,
   providerId = "acpRegistry_claude_cloud",
+  env = process.env,
   dryRun = false,
 }: {
   t3Home?: string;
@@ -363,8 +375,10 @@ export async function configureT3CodeProvider({
   claudeBin?: string;
   codexBin?: string;
   includeCodex?: boolean;
+  includeProviders?: ProviderName[];
   relayPort?: number;
   providerId?: string;
+  env?: NodeJS.ProcessEnv;
   dryRun?: boolean;
 } = {}): Promise<ConfigureT3Result> {
   const settingsPath = join(t3Home, "userdata", "settings.json");
@@ -377,66 +391,108 @@ export async function configureT3CodeProvider({
   }
 
   const settings = JSON.parse(raw) as T3SettingsFile;
-  const existingId = await detectT3ClaudeCloudProvider({ ...process.env, T3CODE_HOME: t3Home });
+  const existingId = await detectT3ClaudeCloudProvider({ ...env, T3CODE_HOME: t3Home });
   const targetId = existingId || providerId;
-  const resolvedClaude = claudeBin || (await resolveClaudeBinary());
+  const resolvedClaude = claudeBin || (await resolveClaudeBinary(env));
 
   settings.providerInstances = settings.providerInstances && typeof settings.providerInstances === "object"
     ? settings.providerInstances
     : {};
-  const previous = settings.providerInstances[targetId] || {};
-  const envMap = new Map<string, T3ProviderEnvEntry>(
-    (Array.isArray(previous.environment) ? previous.environment : [])
-      .filter((entry): entry is T3ProviderEnvEntry => Boolean(entry && typeof entry.name === "string"))
-      .map((entry) => [entry.name, entry]),
-  );
-  envMap.set("CLOUD_ACP_CLAUDE_BIN", { name: "CLOUD_ACP_CLAUDE_BIN", value: resolvedClaude, sensitive: false });
-  envMap.set("CLOUD_ACP_AUTO_BRANCH", { name: "CLOUD_ACP_AUTO_BRANCH", value: "1", sensitive: false });
-  envMap.set("CLOUD_ACP_RELAY_PORT", { name: "CLOUD_ACP_RELAY_PORT", value: String(relayPort), sensitive: false });
+  const registeredProviders: Partial<Record<ProviderName, string>> = {};
+  const skippedProviders: Array<{ provider: ProviderName; reason: string }> = [];
 
-  settings.providerInstances[targetId] = {
-    ...previous,
-    driver: "acpRegistry",
-    enabled: true,
-    displayName: previous.displayName || "Claude Cloud",
-    accentColor: previous.accentColor || CLAUDE_ACCENT_COLOR,
-    config: {
-      source: "local",
-      commandPath: nodeBin,
-      commandArgs: [cliPath, "claude"],
-    },
-    environment: [...envMap.values()],
-  };
+  const explicitlyListed = Array.isArray(includeProviders) && includeProviders.length > 0;
+  const shouldIncludeClaude = !explicitlyListed || includeProviders!.includes("claude");
 
-  let codexProviderId: string | null = null;
-  if (includeCodex) {
-    codexProviderId = "acpRegistry_codex_cloud";
-    const resolvedCodex = codexBin || (await resolveCodexBinary());
-    const prevCodex = settings.providerInstances[codexProviderId] || {};
-    const codexEnv = new Map<string, T3ProviderEnvEntry>(
-      (Array.isArray(prevCodex.environment) ? prevCodex.environment : [])
+  if (shouldIncludeClaude) {
+    const previous = settings.providerInstances[targetId] || {};
+    const envMap = new Map<string, T3ProviderEnvEntry>(
+      (Array.isArray(previous.environment) ? previous.environment : [])
         .filter((entry): entry is T3ProviderEnvEntry => Boolean(entry && typeof entry.name === "string"))
         .map((entry) => [entry.name, entry]),
     );
-    codexEnv.set("CLOUD_ACP_CODEX_BIN", { name: "CLOUD_ACP_CODEX_BIN", value: resolvedCodex, sensitive: false });
-    settings.providerInstances[codexProviderId] = {
-      ...prevCodex,
+    envMap.set("CLOUD_ACP_CLAUDE_BIN", { name: "CLOUD_ACP_CLAUDE_BIN", value: resolvedClaude, sensitive: false });
+    envMap.set("CLOUD_ACP_AUTO_BRANCH", { name: "CLOUD_ACP_AUTO_BRANCH", value: "1", sensitive: false });
+    envMap.set("CLOUD_ACP_RELAY_PORT", { name: "CLOUD_ACP_RELAY_PORT", value: String(relayPort), sensitive: false });
+
+    settings.providerInstances[targetId] = {
+      ...previous,
       driver: "acpRegistry",
       enabled: true,
-      displayName: prevCodex.displayName || "Codex Cloud",
+      displayName: previous.displayName || "Claude Cloud",
+      accentColor: previous.accentColor || CLAUDE_ACCENT_COLOR,
       config: {
         source: "local",
         commandPath: nodeBin,
-        commandArgs: [cliPath, "codex"],
+        commandArgs: [cliPath, "claude"],
       },
-      environment: [...codexEnv.values()],
+      environment: [...envMap.values()],
     };
+    registeredProviders.claude = targetId;
+  }
+
+  const extraTargets = new Set<ProviderName>(
+    (includeProviders || []).filter((name) => name !== "claude"),
+  );
+  if (includeCodex) extraTargets.add("codex");
+
+  // Auto-include API-key cloud providers only when the user already has credentials configured.
+  if (!explicitlyListed) {
+    if (env.CLOUD_ACP_CURSOR_API_KEY || env.CURSOR_AGENTS_API_KEY || env.CURSOR_API_KEY) extraTargets.add("cursor");
+    if (env.CLOUD_ACP_JULES_API_KEY || env.JULES_API_KEY) extraTargets.add("jules");
+    if (env.CLOUD_ACP_DEVIN_API_KEY || env.DEVIN_API_KEY) extraTargets.add("devin");
+  }
+
+  let codexProviderId: string | null = null;
+  for (const name of extraTargets) {
+    const impl = getProvider(name);
+    const providerEnv: NodeJS.ProcessEnv = name === "codex"
+      ? { ...env, CLOUD_ACP_CODEX_BIN: codexBin || (await resolveCodexBinary(env)) }
+      : env;
+    const reg = await impl.t3Registration?.({ env: providerEnv, relayPort });
+    if (!reg) {
+      const status = await impl.checkStatus(providerEnv);
+      skippedProviders.push({ provider: name, reason: status.detail });
+      continue;
+    }
+    const prev = settings.providerInstances[reg.providerId] || {};
+    const mergedEnv = new Map<string, T3ProviderEnvEntry>(
+      (Array.isArray(prev.environment) ? prev.environment : [])
+        .filter((entry): entry is T3ProviderEnvEntry => Boolean(entry && typeof entry.name === "string"))
+        .map((entry) => [entry.name, entry]),
+    );
+    for (const entry of reg.env) {
+      mergedEnv.set(entry.name, entry);
+    }
+    settings.providerInstances[reg.providerId] = {
+      ...prev,
+      driver: "acpRegistry",
+      enabled: true,
+      displayName: prev.displayName || reg.displayName,
+      ...(prev.accentColor || reg.accentColor ? { accentColor: prev.accentColor || reg.accentColor } : {}),
+      config: {
+        source: "local",
+        commandPath: nodeBin,
+        commandArgs: [cliPath, ...reg.commandArgs],
+      },
+      environment: [...mergedEnv.values()],
+    };
+    registeredProviders[name] = reg.providerId;
+    if (name === "codex") codexProviderId = reg.providerId;
   }
 
   if (!dryRun) {
     await writeFile(settingsPath, JSON.stringify(settings, null, 2) + "\n");
   }
-  return { configured: !dryRun, providerId: targetId, codexProviderId, settingsPath, created: !existingId };
+  return {
+    configured: !dryRun,
+    providerId: shouldIncludeClaude ? targetId : undefined,
+    codexProviderId,
+    registeredProviders,
+    skippedProviders,
+    settingsPath,
+    created: !existingId,
+  };
 }
 
 export async function installBundledSkills({
@@ -579,11 +635,16 @@ export async function runDoctor({
     );
   }
 
+  const providerStatuses = await Promise.all(
+    PROVIDER_NAMES.map((name) => getProvider(name).checkStatus(env)),
+  );
+
   const sessions = new Sessions(join(stateRoot, "claude"));
   const pruned = await sessions.pruneEmpty();
   return {
     ok: checks.every((c) => c.ok),
     checks,
+    providers: providerStatuses,
     prunedEmptySessions: pruned,
     publicUrl,
   };

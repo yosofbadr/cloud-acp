@@ -19,9 +19,12 @@ export interface SessionRecord {
   unattended?: boolean;
   vmSessionId?: string | null;
   url?: string | null;
+  prUrl?: string | null;
+  prNumber?: number | null;
   selectedModel?: string;
   selectedEffort?: string;
   selectedEnvironment?: string;
+  providerOptions?: Record<string, string>;
   syncedEventCount?: number;
   syncedEventKeys?: string[];
   lastSyncedAt?: string;
