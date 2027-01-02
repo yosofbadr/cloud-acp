@@ -10,7 +10,7 @@ import type {
   CreateElicitationResponse,
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
-import { shareImages } from "../claude-images.js";
+import { decodeImages, deleteRefCommand, shareImages, type SharedImages } from "../claude-images.js";
 import {
   createPersistentClaudeRpc,
   getCloudSessionTranscript,
@@ -24,6 +24,8 @@ import {
   emitTranscriptEvents,
   fetchClaudeTranscript,
   isGitRepoWithOrigin,
+  parseRepoSlug,
+  readEnclosingOriginSlug,
   readGitOriginSlug,
   summarizeToolTitle,
   toolKindForName,
@@ -70,10 +72,12 @@ import type {
 import {
   checkLocalGitCloudNotice,
   firstDescriptiveLine,
+  isNetworkError,
   parseJson,
   parseNamedEnvOptions,
   probeBinaryVersion,
   requireSuccess,
+  retryNetwork,
   runCommandStream,
   runInteractiveLogin,
   sessionNameFromPrompt,
@@ -1023,36 +1027,9 @@ function launchBudgetMs(env: NodeJS.ProcessEnv): number {
   return (Number.isFinite(minutes) && minutes >= 0 && env.CLOUD_ACP_LAUNCH_MINUTES ? minutes : 15) * 60_000;
 }
 
-const networkErrorPattern =
-  /timeout of \d+ms exceeded|timed? ?out|ETIMEDOUT|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|network error|fetch failed|could not resolve host|connection (?:reset|refused|closed)|early EOF|status code (?:429|5\d\d)|could not be read right now/i;
-
-function isNetworkError(error: unknown): boolean {
-  if (error instanceof WorkspaceTrustRequiredError) return false;
-  if (error instanceof Error && "killed" in error && error.killed === true) return true;
-  return networkErrorPattern.test(error instanceof Error ? error.message : String(error));
-}
-
 function rethrowNetworkError(error: unknown): null {
   if (isNetworkError(error)) throw error;
   return null;
-}
-
-async function retryNetwork<T>(
-  attempt: () => Promise<T>,
-  { signal, budgetMs, onRetry }: { signal: AbortSignal; budgetMs: number; onRetry?: (error: unknown) => Promise<T | null> },
-): Promise<T> {
-  const deadline = Date.now() + budgetMs;
-  for (let tries = 0; ; tries += 1) {
-    signal.throwIfAborted();
-    try {
-      return await attempt();
-    } catch (error) {
-      if (signal.aborted || !isNetworkError(error) || Date.now() >= deadline) throw error;
-      await sleep(Math.min(1_000 * 2 ** tries, 15_000), signal);
-      const recovered = await onRetry?.(error);
-      if (recovered) return recovered;
-    }
-  }
 }
 
 async function findLaunchedSession(
@@ -1121,10 +1098,7 @@ async function applyChangedSettings(turn: ProviderTurn, env: NodeJS.ProcessEnv):
 }
 
 async function requireGitHubCheckout(cwd: string): Promise<void> {
-  const root = await execFile("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 15_000 })
-    .then((result) => result.stdout.trim())
-    .catch(() => cwd);
-  if (await isGitRepoWithOrigin(root)) return;
+  if (await isGitRepoWithOrigin(cwd)) return;
   const children = await readdir(cwd, { withFileTypes: true }).catch(() => []);
   const checkouts: string[] = [];
   for (const child of children) {
@@ -1188,7 +1162,68 @@ async function requestWorkspaceTrust(turn: ProviderTurn, env: NodeJS.ProcessEnv)
   }
 }
 
+const slashCommandPattern = /^\/[A-Za-z][\w:-]*(?=\s|$)/;
+
+/** Fails before anything is sent when the images of a turn could not reach its session. */
+async function checkTurnImages({ cwd, images = [], prompt, session }: ProviderTurn): Promise<void> {
+  const text = prompt.trim();
+  if ([attachCommandPattern, syncCommandPattern, watchCommandPattern, slashCommandPattern].some((pattern) => pattern.test(text))) {
+    throw new Error(`Images cannot be attached to the command \`${text.slice(0, 80)}\`. Send them with an ordinary message.`);
+  }
+  decodeImages(images);
+  const origin = await readEnclosingOriginSlug(cwd);
+  if (!origin) throw new Error(`Images reach the cloud session through the repository's \`origin\`, and ${cwd} is not a GitHub checkout.`);
+  const repo = parseRepoSlug(session.repo);
+  if (repo && repo !== origin) {
+    throw new Error(`This cloud session works on ${repo}, but \`origin\` in ${cwd} is ${origin}. Send the images from a checkout of ${repo}.`);
+  }
+}
+
+interface ImageDelivery {
+  shared?: SharedImages;
+  delivered: boolean;
+  settled: boolean;
+}
+
+async function addImages(turn: ProviderTurn, env: NodeJS.ProcessEnv, delivery: ImageDelivery): Promise<string> {
+  if (!turn.images?.length) return turn.prompt;
+  delivery.shared = await shareImages(turn.cwd, turn.images, turn.signal, {
+    budgetMs: launchBudgetMs(env),
+    report: (message) => reportImages(turn, message),
+  });
+  return `${turn.prompt.trim()}\n\n${delivery.shared.note}`;
+}
+
+async function reportImages(turn: ProviderTurn, message: string): Promise<void> {
+  // The client may be gone, and that must not hide why the turn ended.
+  await Promise.resolve(turn.emit(`\n\n*${message}*\n`)).catch(() => {});
+}
+
+/** A watch can also settle on an idle session that has not picked the message up. */
+function hasReadMessage({ settled, transcript }: WatchOutcome): boolean {
+  return settled && transcript?.events.at(-1)?.kind !== "user";
+}
+
 export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
+  if (turn.images?.length) await checkTurnImages(turn);
+  const delivery: ImageDelivery = { delivered: false, settled: false };
+  try {
+    await runTurn(turn, env, delivery);
+  } finally {
+    const { shared, delivered, settled } = delivery;
+    if (shared && (settled || !delivered)) {
+      await shared.remove();
+    } else if (shared) {
+      await reportImages(
+        turn,
+        "The attached images stay encrypted on `origin`, because the cloud session may not have read them yet. " +
+        `Once it has, delete them with \`${deleteRefCommand(shared.ref)}\`.`,
+      );
+    }
+  }
+}
+
+async function runTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv, delivery: ImageDelivery): Promise<void> {
   const binary = env.CLOUD_ACP_CLAUDE_BIN || "claude";
   const trimmed = turn.prompt.trim();
 
@@ -1246,7 +1281,9 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
     }
 
     await applyChangedSettings(turn, env);
-    await sendCloudMessage(turn, env, turn.prompt);
+    const message = await addImages(turn, env, delivery);
+    await sendCloudMessage(turn, env, message);
+    delivery.delivered = true;
 
     const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
     if (!canPoll) {
@@ -1255,22 +1292,23 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
     }
 
     await sleep(followUpDelayMs(env), turn.signal);
-    await watchAndAnswer(turn, env, {
+    delivery.settled = hasReadMessage(await watchAndAnswer(turn, env, {
       requireNewEvent: true,
       sessionKnown: true,
-      suppressUserPrompt: turn.prompt,
-    });
+      suppressUserPrompt: message,
+    }));
     return;
   }
 
   if (env.CLOUD_ACP_ALLOW_NO_REPO !== "1") await requireGitHubCheckout(turn.cwd);
+  const message = await addImages(turn, env, delivery);
   const isolated = await prepareIsolatedCloudWorktree(turn.cwd, turn.prompt, env, turn.signal);
   if (!isolated) {
     const gitNotice = await checkLocalGitCloudNotice(turn.cwd, "Claude Cloud");
     if (gitNotice) await turn.emit(gitNotice + "\n\n");
   }
   const { model: launchModel, effort: launchEffort } = pickedSettings(turn.session, env);
-  const brief = `${turn.prompt}${launchEffort === "ultracode" ? ultracodeKeyword : ""}\n\n${UNATTENDED_NOTE}`;
+  const brief = `${message}${launchEffort === "ultracode" ? ultracodeKeyword : ""}\n\n${UNATTENDED_NOTE}`;
   const launchPrompt = isolated
     ? `${brief}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
     : brief;
@@ -1286,6 +1324,7 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
   const launchTurn: ProviderTurn = isolated ? { ...turn, cwd: isolated.worktreeDir } : turn;
   let sessionId: string | undefined;
   const adopt = async (id: string): Promise<void> => {
+    delivery.delivered = true;
     await turn.remember(id);
     await turn.updateSession?.({
       unattended: true,
@@ -1369,6 +1408,7 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
       sessionKnown: true,
       suppressUserPrompt: "Task:\n" + launchPrompt,
     });
+    delivery.settled = hasReadMessage(outcome);
     if (outcome.settled && !outcome.awaitingAnswer) {
       const prUrl = extractPullRequestUrl(outcome.transcript);
       const reportedBranch = outcome.transcript?.branch || turn.session.branch;
@@ -1487,7 +1527,7 @@ export const claudeProvider: CloudProvider = {
   title: "Claude Cloud",
   description: "Claude Code Cloud sessions (claude.ai/code) via official `claude` CLI",
   accentColor: CLAUDE_ACCENT_COLOR,
-  shareImages,
+  acceptsImages: true,
   run: runClaudeTurn,
   loadSession: loadClaudeSession,
   buildSessionConfig: buildClaudeSessionConfig,

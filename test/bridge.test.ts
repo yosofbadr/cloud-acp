@@ -323,34 +323,219 @@ async function githubCheckout(t: TestContext): Promise<string> {
   return repo;
 }
 
-test("images in a prompt reach the cloud session encrypted and are removed afterwards", { timeout: 20_000 }, async (t) => {
+const pixels = Buffer.from("not really a PNG \0\r\n\xff", "latin1");
+const image = { data: pixels.toString("base64"), mimeType: "image/png" };
+type Client = Awaited<ReturnType<typeof connect>>;
+const promptWithImage = (client: Client, sessionId: string, text: string, attached = image) => client.agent.request("session/prompt", {
+  sessionId,
+  prompt: [{ type: "text", text }, { type: "image", ...attached }],
+});
+
+/** A checkout whose origin logs each pushed ref, so a test can tell "removed" from "never pushed". */
+async function imageCheckout(t: TestContext) {
   const repo = await githubCheckout(t);
+  const origin = join(repo, "..", "origin.git");
+  const log = join(repo, "..", "pushed");
+  const hook = (script: string) => writeFile(join(origin, "hooks", "post-receive"), `#!/bin/sh\nread old new ref\necho "$ref" >> '${log}'\n${script}\n`, { mode: 0o755 });
+  await hook("");
+  return {
+    repo,
+    origin,
+    hook,
+    pushed: async () => (await readFile(log, "utf8").catch(() => "")).includes("refs/cloud-acp/images/"),
+    refs: async () => (await execFile("git", ["-C", origin, "for-each-ref", "--format=%(refname)", "refs/cloud-acp"])).stdout.trim(),
+  };
+}
+
+test("images in a prompt reach the cloud session encrypted and are removed afterwards", { timeout: 20_000 }, async (t) => {
+  const { repo, origin, refs } = await imageCheckout(t);
   const git = async (...args: string[]) => (await execFile("git", ["-C", repo, ...args])).stdout;
-  const pixels = Buffer.from("not really a PNG \0\r\n\xff", "latin1");
-  const image = { data: pixels.toString("base64"), mimeType: "image/png" };
   await writeFile(join(repo, "staged.txt"), "mine\n", "utf8");
   await git("add", "staged.txt");
 
   const shared = await shareImages(repo, [image, image]);
   assert.equal(await git("status", "--porcelain"), "A  staged.txt\n");
-  const [ref] = (await git("ls-remote", "origin", "refs/cloud-acp/*")).match(/refs\/\S+/) ?? [];
-  assert.ok(ref);
-  await git("fetch", "-q", "origin", ref);
-  assert.doesNotMatch(await git("show", "FETCH_HEAD:0"), /not really/);
-  await execFile("sh", ["-c", shared.note.match(/`([^`]+)`/)![1]], { cwd: repo });
-  const paths = shared.note.match(/then open (\S+), (\S+) with/)!.slice(1);
-  t.after(() => Promise.all(paths.map((path) => rm(path, { force: true }))));
-  for (const path of paths) assert.deepEqual(await readFile(path), pixels);
-  await shared.remove();
-  assert.equal(await git("ls-remote", "origin", "refs/cloud-acp/*"), "");
+  assert.equal(await refs(), shared.ref);
+  const commit = (await git("ls-remote", "origin", shared.ref)).split("\t")[0];
+  assert.doesNotMatch(await git("show", `${commit}:0`), /not really/);
+  const command = shared.note.match(/`([^`]+)`/)![1];
+  assert.ok(command.includes(`git show ${commit}:0 `) && command.includes(`git show ${commit}:1 `), command);
+  assert.doesNotMatch(command, /FETCH_HEAD/);
 
-  const cloud = await askingSession(await workspace(t), "Done.", []);
+  const paths = shared.note.match(/then open (\S+), (\S+) with/)!.slice(1);
+  const files = paths.flatMap((path) => [path, `${path}.enc`]);
+  const clean = () => Promise.all(files.map((path) => rm(path, { force: true })));
+  t.after(clean);
+  const cloudClone = async (name: string): Promise<string> => {
+    const clone = join(repo, "..", name);
+    await execFile("git", ["clone", "-q", `file://${origin}`, clone]);
+    return clone;
+  };
+  await execFile("sh", ["-c", command], { cwd: await cloudClone("vm") });
+  for (const path of paths) assert.deepEqual(await readFile(path), pixels);
+
+  await clean();
+  await git("push", "-q", "-f", "origin", `HEAD:${shared.ref}`);
+  await assert.rejects(execFile("sh", ["-c", command], { cwd: await cloudClone("tampered") }));
+  await assert.rejects(stat(paths[0]), /ENOENT/);
+  await shared.remove();
+  assert.equal(await refs(), "");
+
+  const inside = join(repo, "packages", "app");
+  await mkdir(inside, { recursive: true });
+  for (const cwd of [repo, inside]) {
+    const cloud = await askingSession(await workspace(t), "Done.", ["A cat."]);
+    const client = await connect(t, "claude", cwd, cloud.env);
+    const { sessionId } = await client.newSession();
+    await client.prompt(sessionId, "watch session_Test123");
+    await promptWithImage(client, sessionId, "What is this?");
+    assert.match((await cloud.sent())[0], /^What is this\?\n\n\(The user attached an image\. Before you answer, run `git fetch /);
+    assert.match(client.text.join(""), /A cat\./);
+    assert.doesNotMatch(client.text.join(""), /stay encrypted/);
+    assert.equal(await refs(), "");
+    await client.close();
+  }
+});
+
+test("a launch sends its images after the local checks and removes them when it fails", { timeout: 20_000, skip: !hasPtyLaunch }, async (t) => {
+  const { repo, pushed, refs } = await imageCheckout(t);
+  const cloud = await askingSession(await workspace(t), "A cat.");
+  const client = await connect(t, "claude", repo, { ...cloud.env, CLOUD_ACP_ALLOW_NO_REPO: "", CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS: "1" });
+  const failed = await client.newSession();
+  await assert.rejects(promptWithImage(client, failed.sessionId, "Untrusted workspace"), /requires workspace trust/);
+  assert.equal(await pushed(), true);
+  assert.equal(await refs(), "");
+
+  const { sessionId } = await client.newSession();
+  await promptWithImage(client, sessionId, "");
+  assert.match(client.text.join(""), /Started a Claude Cloud session[\s\S]*A cat\./);
+  assert.equal(await refs(), "");
+  await client.close();
+
+  const outside = await connect(t, "claude", join(repo, ".."));
+  const { sessionId: outsideId } = await outside.newSession();
+  await assert.rejects(promptWithImage(outside, outsideId, "What is this?"), /is not a GitHub checkout/);
+  await outside.close();
+});
+
+test("images stay on origin while the turn has not settled, and the client learns how to delete them", { timeout: 20_000 }, async (t) => {
+  for (const held of [true, false]) {
+    const { repo, refs } = await imageCheckout(t);
+    const cloud = await askingSession(await workspace(t), "Done.");
+    const client = await connect(t, "claude", repo, { ...cloud.env, CLOUD_ACP_WAIT_REPLY: held ? "" : "0" });
+    const { sessionId } = await client.newSession();
+    await client.prompt(sessionId, "attach session_Test123 --unattended");
+    if (held) await cloud.update({ busy: true, session: { ...(await cloud.read()).session, status: "requires_action", worker_status: "requires_action" } });
+    await promptWithImage(client, sessionId, "What is this?");
+    const ref = await refs();
+    assert.match(ref, /^refs\/cloud-acp\/images\/\w+$/);
+    const text = client.text.join("");
+    assert.match(text, held ? /Not finished: the cloud session is held/ : /Follow-up queued/);
+    assert.ok(text.includes(`git push origin --delete ${ref}`), text);
+    await client.close();
+  }
+});
+
+test("Stop removes images that are still being pushed and keeps delivered ones", { timeout: 20_000 }, async (t) => {
+  const { repo, hook, refs } = await imageCheckout(t);
+  const cloud = await askingSession(await workspace(t), "Done.");
   const client = await connect(t, "claude", repo, cloud.env);
   const { sessionId } = await client.newSession();
-  await client.prompt(sessionId, "watch session_Test123");
-  await client.agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "What is this?" }, { type: "image", ...image }] });
-  assert.match((await cloud.sent())[0], /^What is this\?\n\n\(The user attached an image\. Before you answer, run `git fetch /);
-  assert.equal(await git("ls-remote", "origin", "refs/cloud-acp/*"), "");
+  await client.prompt(sessionId, "attach session_Test123");
+  const waitFor = async (ready: () => Promise<boolean>) => {
+    while (!(await ready())) await new Promise((resolve) => setTimeout(resolve, 25));
+  };
+
+  await hook('case "$old" in *[!0]*) ;; *) sleep 2 ;; esac');
+  const pushing = promptWithImage(client, sessionId, "What is this?");
+  await waitFor(async () => Boolean(await refs()));
+  await client.cancel(sessionId);
+  assert.deepEqual(await pushing, { stopReason: "cancelled" });
+  assert.equal(await refs(), "");
+  assert.deepEqual(await cloud.sent(), []);
+
+  await hook("");
+  await cloud.update({ busy: true });
+  const watching = promptWithImage(client, sessionId, "What is this?");
+  await waitFor(async () => (await cloud.sent()).length > 0);
+  // The command still has to report that it sent the message.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await client.cancel(sessionId);
+  assert.deepEqual(await watching, { stopReason: "cancelled" });
+  assert.ok(client.text.join("").includes(`git push origin --delete ${await refs()}`));
+  assert.notEqual(await refs(), "");
+  await client.close();
+});
+
+test("a follow-up that fails before delivery leaves no images on origin", { timeout: 20_000 }, async (t) => {
+  const { repo, origin, pushed, refs } = await imageCheckout(t);
+  const root = await workspace(t);
+  const cloud = await askingSession(root, "Done.");
+  const claude = join(root, "claude");
+  await writeFile(claude, `#!/bin/sh\n[ "$2" = "--cloud" ] && [ -e '${root}/signed-out' ] && { echo 'Please run /login' >&2; exit 1; }\nexec '${fixture}' "$@"\n`, { mode: 0o755 });
+  const client = await connect(t, "claude", repo, { ...cloud.env, CLOUD_ACP_CLAUDE_BIN: claude });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "attach session_Test123");
+
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await cloud.update({ rejects: "/model sonnet" });
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?"), /Rejected \/model sonnet/);
+  assert.equal(await pushed(), false);
+
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "opus" });
+  await cloud.update({ rejects: undefined });
+  await client.prompt(sessionId, "Use opus");
+  await writeFile(join(root, "signed-out"), "");
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?"), /Please run \/login/);
+  assert.equal(await pushed(), true);
+  assert.equal(await refs(), "");
+
+  await writeFile(join(origin, "hooks", "update"), "#!/bin/sh\ncase \"$3\" in *[!0]*) ;; *) exit 1 ;; esac\n", { mode: 0o755 });
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?"), /Please run \/login/);
+  const text = client.text.join("");
+  assert.ok(text.includes(`could not be removed from \`origin\``) && text.includes(`git push origin --delete ${await refs()}`), text);
+
+  await writeFile(join(origin, "hooks", "pre-receive"), "#!/bin/sh\necho 'No hidden refs here' >&2\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?"), (error: Error) => {
+    assert.match(error.message, /could not be pushed to `origin` \(remote: No hidden refs here\)\. Check that you can push/);
+    assert.doesNotMatch(error.message, /Command failed|cloud-acp-images-/);
+    return true;
+  });
+  await client.close();
+});
+
+test("images are refused before a push for another repository, a command or unusable data", { timeout: 20_000 }, async (t) => {
+  const { repo, pushed } = await imageCheckout(t);
+  const cloud = await askingSession(await workspace(t), "Done.");
+  const client = await connect(t, "claude", repo, cloud.env);
+  const { sessionId } = await client.newSession();
+  for (const command of ["watch session_Test123", "attach https://claude.ai/code/session_Test123"]) {
+    await assert.rejects(promptWithImage(client, sessionId, command), /Images cannot be attached to the command/);
+  }
+  await client.prompt(sessionId, "attach session_Test123");
+  for (const command of ["/watch", "watch 5", "/sync", "/compact", "/review the diff"]) {
+    await assert.rejects(promptWithImage(client, sessionId, command), /Images cannot be attached to the command/, command);
+  }
+
+  const megabytes = (count: number) => ({ data: Buffer.alloc(count * 1024 * 1024).toString("base64"), mimeType: "image/png" });
+  for (const [attached, error] of [
+    [[{ ...image, mimeType: "image/svg+xml" }], /has the type image\/svg\+xml\. Only PNG, JPEG, GIF and WebP/],
+    [[{ ...image, data: "" }], /is empty/],
+    [[image, { ...image, data: "data:image/png;base64,AAAA" }], /Attached image 2 is not valid base64/],
+    [[megabytes(11)], /larger than 10 MB/],
+    [[megabytes(9), megabytes(9), megabytes(9)], /larger than 20 MB together/],
+    [Array.from({ length: 11 }, () => image), /at most 10 images/],
+  ] as const) await assert.rejects(shareImages(repo, [...attached]), error);
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?", { ...image, mimeType: "image/svg+xml" }), /has the type image\/svg\+xml/);
+
+  await execFile("git", ["-C", repo, "remote", "set-url", "origin", "https://github.com/example/other.git"]);
+  await assert.rejects(promptWithImage(client, sessionId, "What is this?"), /works on example\/demo-repo, but `origin` in \S+ is example\/other/);
+  assert.equal(await pushed(), false);
+  assert.deepEqual(await cloud.sent(), []);
+
+  await execFile("git", ["-C", repo, "remote", "set-url", "origin", "https://github.com/example/demo-repo.git"]);
+  await promptWithImage(client, sessionId, "/tmp/shot.png shows the bug");
+  assert.match((await cloud.sent())[0], /^\/tmp\/shot\.png shows the bug\n\n\(The user attached an image/);
   await client.close();
 });
 
@@ -422,10 +607,11 @@ test("Claude launches from a folder inside a GitHub checkout", {
 }, async (t) => {
   const inside = join(await githubCheckout(t), "packages", "app");
   await mkdir(inside, { recursive: true });
-  const client = await connect(t, "claude", inside, { CLOUD_ACP_ALLOW_NO_REPO: "" });
+  const cloud = await askingSession(await workspace(t), "Finished.");
+  const client = await connect(t, "claude", inside, { ...cloud.env, CLOUD_ACP_ALLOW_NO_REPO: "" });
   const { sessionId } = await client.newSession();
   await client.prompt(sessionId, "First Claude prompt");
-  assert.match(client.text.join(""), /Started a Claude Cloud session/);
+  assert.match(client.text.join(""), /Started a Claude Cloud session[\s\S]*Finished\./);
   await client.close();
 });
 
@@ -503,7 +689,7 @@ async function askingSession(cwd: string, message: string, replies: string[] = [
     ],
     replies,
   }), "utf8");
-  const read = async () => JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; sent?: string[] };
+  const read = async () => JSON.parse(await readFile(stateFile, "utf8")) as { session: object; entries: unknown[]; sent?: string[] };
   return {
     env: {
       CLOUD_ACP_POLL_MS: "50",

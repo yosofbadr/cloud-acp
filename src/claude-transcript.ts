@@ -270,8 +270,16 @@ export async function readGitOriginSlug(repoDir: string): Promise<string | null>
   return parseRepoSlug(url);
 }
 
-export async function isGitRepoWithOrigin(repoDir: string): Promise<boolean> {
-  return Boolean(await readGitOriginSlug(repoDir));
+/** Also finds the checkout that a subdirectory belongs to. */
+export async function readEnclosingOriginSlug(directory: string): Promise<string | null> {
+  const root = await execCollect("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 15_000 })
+    .then((result) => result.stdout.trim())
+    .catch(() => "");
+  return readGitOriginSlug(root || directory);
+}
+
+export async function isGitRepoWithOrigin(directory: string): Promise<boolean> {
+  return Boolean(await readEnclosingOriginSlug(directory));
 }
 
 export function defaultWorkspaceRoots(env: NodeJS.ProcessEnv = process.env): string[] {
