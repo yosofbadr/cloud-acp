@@ -8,6 +8,7 @@ import type {
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import type { ClaudeTranscript, EmitSessionUpdate } from "../claude-transcript.js";
+import type { PromptImage } from "../claude-images.js";
 import type { SessionRecord, Sessions } from "../sessions.js";
 
 export type ProviderName = "claude" | "codex" | "cursor" | "jules" | "copilot" | "devin";
@@ -34,6 +35,7 @@ export interface ProviderTurn {
   mediaDir: string;
   signal: AbortSignal;
   prompt: string;
+  images?: PromptImage[];
   emit: (chunk: string) => Promise<void> | void;
   emitUpdate: EmitSessionUpdate;
   requestPermission?: PermissionRequester;
@@ -101,6 +103,8 @@ export interface CloudProvider {
   readonly title: string;
   readonly description: string;
   readonly accentColor?: string;
+  /** Without it only text prompts are accepted. */
+  readonly acceptsImages?: boolean;
   run(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>;
   loadSession(ctx: SessionLoaderContext): Promise<void>;
   buildSessionConfig(

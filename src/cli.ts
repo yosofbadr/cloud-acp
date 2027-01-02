@@ -877,6 +877,7 @@ async function serve(provider: ProviderName): Promise<void> {
         agentCapabilities: {
           loadSession: true,
           sessionCapabilities: { list: {}, resume: {} },
+          ...(impl.acceptsImages ? { promptCapabilities: { image: true } } : {}),
         },
         authMethods: impl.buildAuthMethods(params?.clientCapabilities, process.env),
       };
@@ -931,15 +932,16 @@ async function serve(provider: ProviderName): Promise<void> {
       if (active.has(sessionId)) {
         throw acp.RequestError.invalidParams(undefined, "This session already has a prompt in progress");
       }
-      if (prompt.some((block) => block.type !== "text")) {
-        throw acp.RequestError.invalidParams(undefined, "Cloud ACP accepts text prompts only");
+      const images = prompt.filter((block): block is Extract<acp.ContentBlock, { type: "image" }> => block.type === "image");
+      if (prompt.some((block) => block.type !== "text" && !(block.type === "image" && impl.acceptsImages))) {
+        throw acp.RequestError.invalidParams(undefined, `Cloud ACP accepts ${impl.acceptsImages ? "text and image" : "text"} prompts only`);
       }
       const rawText = prompt
         .filter((block): block is Extract<acp.ContentBlock, { type: "text" }> => block.type === "text")
         .map((block) => block.text)
         .join("\n");
       const text = unwrapClientPrompt(rawText);
-      if (!text.trim()) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
+      if (!text.trim() && images.length === 0) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
 
       const controller = new AbortController();
       const loading = getSession(sessionId);
@@ -975,7 +977,8 @@ async function serve(provider: ProviderName): Promise<void> {
           session,
           mediaDir: sessions.mediaDirectory,
           signal: controller.signal,
-          prompt: text,
+          prompt: text.trim() ? text : "See the attached image.",
+          images,
           emit,
           emitUpdate,
           requestPermission,

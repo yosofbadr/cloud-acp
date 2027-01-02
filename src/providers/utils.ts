@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { ClientCapabilities } from "@agentclientprotocol/sdk";
 import { isGitRepoWithOrigin, readGitOriginSlug } from "../claude-transcript.js";
+import { WorkspaceTrustRequiredError } from "../workspace-trust.js";
 import type { NamedOption, ProviderTurn } from "./types.js";
 
 const execFile = promisify(execFileCallback);
@@ -251,6 +252,33 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+const networkErrorPattern =
+  /timeout of \d+ms exceeded|timed? ?out|ETIMEDOUT|ECONN(?:RESET|REFUSED|ABORTED)|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|network error|fetch failed|could not resolve host|connection (?:reset|refused|closed)|early EOF|status code (?:429|5\d\d)|could not be read right now/i;
+
+export function isNetworkError(error: unknown): boolean {
+  if (error instanceof WorkspaceTrustRequiredError) return false;
+  if (error instanceof Error && "killed" in error && error.killed === true) return true;
+  return networkErrorPattern.test(error instanceof Error ? error.message : String(error));
+}
+
+export async function retryNetwork<T>(
+  attempt: () => Promise<T>,
+  { signal, budgetMs, onRetry }: { signal: AbortSignal; budgetMs: number; onRetry?: (error: unknown) => Promise<T | null> },
+): Promise<T> {
+  const deadline = Date.now() + budgetMs;
+  for (let tries = 0; ; tries += 1) {
+    signal.throwIfAborted();
+    try {
+      return await attempt();
+    } catch (error) {
+      if (signal.aborted || !isNetworkError(error) || Date.now() >= deadline) throw error;
+      await sleep(Math.min(1_000 * 2 ** tries, 15_000), signal);
+      const recovered = await onRetry?.(error);
+      if (recovered) return recovered;
+    }
+  }
 }
 
 export function sleepInterruptible(

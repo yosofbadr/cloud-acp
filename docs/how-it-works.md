@@ -12,6 +12,7 @@ See [providers guide](providers.md) for the full 6-provider capability matrix, a
 | Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, `ultracode`, optional `--environment`) | Models and effort levels reported by the local Codex CLI (or `CLOUD_ACP_CODEX_MODELS`), optional `--env` |
 | Stream tool calls & replies | `<1s` via hook relay, `~0.6s` via cloud RPC, with `--teleport` fallback | Streaming JSON events (`reasoning`, `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `agent_message`) |
 | Native Allow/Deny approval cards | Yes via `PermissionRequest` hook -> ACP `session/request_permission` (plus `requires_action` alerts without hooks) | CLI exits on approval required |
+| Images in your prompt | PNG, JPEG, GIF or WebP, [encrypted on a hidden ref](#images-in-a-prompt) of the checkout's `origin` | N/A |
 | Inline screenshots & images | Decoded from `tool_result` blocks to `~/.cloud-acp/claude/media/` | N/A |
 | Attach to existing session | Yes (`attach <url>` / `watch <url>`) | Yes (`attach <thread_id>` / `resume <thread_id>`) |
 | Follow-up messages | Yes (`claude -p --cloud <id>`) + live/polled reply. A model or effort picked mid-session is sent first as `/model` or `/effort` | Yes (`codex exec --cloud resume`) |
@@ -51,6 +52,15 @@ A client such as T3 Code starts cloud sessions on behalf of a parent agent, so n
 - **Held requests:** Claude Cloud accepts the answer to a permission request only through a `PermissionRequest` hook or on its own page. A follow-up message waits behind the request. If a session is still held on the second poll and no approval card is open, the turn ends with what it asked for and a link, which wakes the parent agent.
 
 Sessions attached with `watch <url>` whose brief lacks the note stay watched while held, because a person opened them.
+
+## Images in a prompt
+
+`claude --cloud` takes text only, so `cloud-acp` encrypts attached images (AES-256, a new key for each image) and pushes them to `refs/cloud-acp/images/<id>` on the checkout's `origin`. The message tells the session how to fetch the exact commit, decrypt the images and open them.
+
+- **Limits:** up to 10 images, 10 MB each and 20 MB together. Commands such as `/watch`, `attach <url>` or `/model` take no images.
+- **Push access:** you need push access to `origin`, and `origin` must be the repository the session works on. Otherwise the prompt fails before anything is pushed or sent.
+- **Cleanup:** the ref is removed when the turn settles, or when the message could not be delivered. If the turn ends earlier (you stop it, the session is held on a request, the watch time runs out, or `CLOUD_ACP_WAIT_REPLY=0`), the ref stays so the session can still read the images, and `cloud-acp` prints the `git push origin --delete <ref>` command for it. If `cloud-acp` is killed, find leftover refs with `git ls-remote origin 'refs/cloud-acp/*'`.
+- **Privacy:** anyone who can read the repository can fetch the encrypted data while the ref exists. GitHub can keep unreferenced objects, reachable by commit ID, until it collects garbage. The keys are in the message, so they stay in the session transcript and its local copies: anyone with both the transcript and the encrypted data can open the images. Do not attach an image that must not leave your machine.
 
 ## Live hook & approval relay
 
