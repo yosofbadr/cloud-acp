@@ -187,8 +187,21 @@ test("Codex picker offers the models and effort levels Codex reports", async (t)
   assert.equal(values(await set("thought_level", "ultra"), "thought_level").current, "ultra");
   await client.prompt(sessionId, "Check tests");
   assert.match(client.text.join(""), /"--model","gpt-next","--effort","ultra"/);
+
+  // Codex fixes the model when the session starts, but still takes an effort for each follow-up.
+  client.text.length = 0;
+  await set("model", "gpt-next");
+  await client.prompt(sessionId, "Follow up");
+  assert.match(client.text.join(""), /"--json","--effort","ultra","resume"/);
+  await assert.rejects(set("model", "gpt-small"), /Start a new session/);
+
   // A level the new model lacks must not be sent with it.
-  assert.deepEqual(values(await set("model", "gpt-small"), "thought_level"), { current: "default", all: ["default", "low", "max"] });
+  const { sessionId: unsent } = await client.newSession();
+  for (const [configId, value] of [["model", "gpt-next"], ["thought_level", "ultra"]]) {
+    await client.agent.request("session/set_config_option", { sessionId: unsent, configId, value });
+  }
+  const switched = await client.agent.request("session/set_config_option", { sessionId: unsent, configId: "model", value: "gpt-small" });
+  assert.deepEqual(values(switched.configOptions, "thought_level"), { current: "default", all: ["default", "low", "max"] });
   await client.close();
 
   const preset = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_CODEX_MODEL: "gpt-small" });

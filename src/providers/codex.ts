@@ -144,6 +144,9 @@ export function applyCodexConfigOption(
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty model value");
     const clean = value.trim();
+    if (session.remoteId && clean !== (session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim() || "default")) {
+      throw new Error("Codex Cloud keeps the model a session started with. Start a new session to use another model.");
+    }
     if (clean === "default") delete session.selectedModel;
     else session.selectedModel = clean;
     const efforts = codexEffortOptions(session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim(), available);
@@ -297,7 +300,8 @@ export async function runCodexTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): 
   const envFlag = env.CLOUD_ACP_CODEX_ENV_FLAG || "--env";
 
   const args = ["exec", "--cloud", "--json"];
-  if (launchModel && launchModel !== "default") args.push("--model", launchModel);
+  // Codex rejects --model on resume, even when it names the model the session already uses.
+  if (!turn.remoteId && launchModel && launchModel !== "default") args.push("--model", launchModel);
   if (launchEffort && launchEffort !== "default") args.push("--effort", launchEffort);
   if (turn.remoteId) {
     args.push("resume", "--", turn.remoteId, "-");
