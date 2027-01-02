@@ -11,6 +11,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
+import { listCodexModels } from "../dist/codex-models.js";
 import {
   PROVIDER_NAMES,
   applyCopilotConfigOption,
@@ -23,6 +24,7 @@ import {
   buildJulesSessionConfig,
   codexModelOptions,
   extractCursorAgentId,
+  getProvider,
   type ProviderName,
 } from "../dist/providers/index.js";
 import type { SessionRecord } from "../dist/sessions.js";
@@ -133,7 +135,7 @@ async function connectProvider(
 test("provider registry exposes all 6 cloud providers and config helpers validate inputs", () => {
   assert.deepEqual(PROVIDER_NAMES, ["claude", "codex", "cursor", "jules", "copilot", "devin"]);
   assert.ok(codexModelOptions({}).some((m) => m.id === "default"));
-  assert.ok(codexModelOptions({}).some((m) => m.id === "gpt-5.4"));
+  assert.equal(codexModelOptions({}).length, 1);
 
   assert.equal(extractCursorAgentId("bc_abc12345"), "bc_abc12345");
   assert.equal(extractCursorAgentId("https://cursor.com/agents?selectedBcId=bc-1234-5678"), "bc-1234-5678");
@@ -164,6 +166,153 @@ test("provider registry exposes all 6 cloud providers and config helpers validat
   applyDevinConfigOption(devinSession, "playbook", "pb_1", devinEnv);
   assert.equal(devinSession.providerOptions?.maxAcuLimit, "10");
   assert.equal(devinSession.providerOptions?.playbookId, "pb_1");
+});
+
+const codexFixture = fileURLToPath(new URL("./provider-fixture.js", import.meta.url));
+
+function values(options: acp.SessionConfigOption[] | null | undefined, id: string) {
+  const option = options?.find((item) => item.id === id);
+  assert.ok(option?.type === "select");
+  return { current: option.currentValue, all: option.options.map((item) => ("value" in item ? item.value : item.group)) };
+}
+
+test("Codex picker offers the models and effort levels Codex reports", async (t) => {
+  const { repo } = await makeTempRepo(t);
+  const env = { CLOUD_ACP_CODEX_BIN: codexFixture, CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS: "1" };
+
+  const client = await connectProvider(t, "codex", repo, env);
+  const { sessionId, configOptions } = await client.newSession();
+  assert.deepEqual(values(configOptions, "model"), { current: "default", all: ["default", "gpt-next", "gpt-small"] });
+  assert.deepEqual(values(configOptions, "thought_level").all, ["default", "low", "xhigh", "ultra", "max"]);
+  const set = async (configId: string, value: string) =>
+    (await client.agent.request("session/set_config_option", { sessionId, configId, value })).configOptions;
+  assert.deepEqual(values(await set("model", "gpt-next"), "thought_level").all, ["default", "low", "xhigh", "ultra"]);
+  await assert.rejects(set("thought_level", "max"));
+  assert.equal(values(await set("thought_level", "ultra"), "thought_level").current, "ultra");
+  await client.prompt(sessionId, "Check tests");
+  assert.match(client.text.join(""), /"--model","gpt-next","--effort","ultra"/);
+
+  // Codex fixes the model when the session starts, but still takes an effort for each follow-up.
+  client.text.length = 0;
+  await set("model", "gpt-next");
+  await client.prompt(sessionId, "Follow up");
+  assert.match(client.text.join(""), /"--json","--effort","ultra","resume"/);
+  await assert.rejects(set("model", "gpt-small"), /Start a new session/);
+
+  // A level the new model lacks must not be sent with it.
+  const { sessionId: unsent } = await client.newSession();
+  for (const [configId, value] of [["model", "gpt-next"], ["thought_level", "ultra"]]) {
+    await client.agent.request("session/set_config_option", { sessionId: unsent, configId, value });
+  }
+  const switched = await client.agent.request("session/set_config_option", { sessionId: unsent, configId: "model", value: "gpt-small" });
+  assert.deepEqual(values(switched.configOptions, "thought_level"), { current: "default", all: ["default", "low", "max"] });
+  await client.close();
+
+  const preset = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_CODEX_MODEL: "gpt-small" });
+  assert.deepEqual(values((await preset.newSession()).configOptions, "model"), { current: "gpt-small", all: ["default", "gpt-next", "gpt-small"] });
+  await preset.close();
+
+  const custom = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_CODEX_MODELS: "gpt-pinned=Pinned" });
+  assert.deepEqual(values((await custom.newSession()).configOptions, "model").all, ["default", "gpt-pinned"]);
+  await custom.close();
+
+  const older = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_FIXTURE_CODEX_MODELS: "unsupported" });
+  const fallback = (await older.newSession()).configOptions;
+  assert.deepEqual(values(fallback, "model").all, ["default"]);
+  assert.deepEqual(values(fallback, "thought_level").all, ["default", "low", "medium", "high", "xhigh"]);
+  await older.close();
+});
+
+test("a hung Codex model listing times out, is cached briefly, and is force-killed", { timeout: 20_000 }, async (t) => {
+  const { root } = await makeTempRepo(t);
+  const log = join(root, "app-server.log");
+  const env = {
+    ...process.env,
+    CODEX_HOME: root,
+    CLOUD_ACP_CODEX_BIN: codexFixture,
+    CLOUD_ACP_FIXTURE_CODEX_MODELS: "hang",
+    CLOUD_ACP_FIXTURE_CODEX_LOG: log,
+  };
+  const pids = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map(Number);
+  const until = async (done: () => Promise<boolean> | boolean) => {
+    while (!(await done())) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const running = (pid: number) => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  t.after(async () => (await pids()).filter(running).forEach((pid) => process.kill(pid, "SIGKILL")));
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+
+  const listing = listCodexModels(env);
+  await until(async () => (await pids()).length === 1);
+  const [pid] = await pids();
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(await listing, []);
+  assert.deepEqual(await listCodexModels(env), []);
+  assert.deepEqual(await pids(), [pid]);
+
+  assert.ok(running(pid));
+  t.mock.timers.tick(5_000);
+  await until(() => !running(pid));
+
+  t.mock.timers.tick(60_000);
+  const retried = await listCodexModels({ ...env, CLOUD_ACP_FIXTURE_CODEX_MODELS: "" });
+  assert.deepEqual(retried.map((model) => model.id), ["gpt-next", "gpt-small"]);
+});
+
+test("a failed Codex model refresh keeps the last list and the saved effort", async (t) => {
+  const { root } = await makeTempRepo(t);
+  const codex = getProvider("codex");
+  const env = { ...process.env, CODEX_HOME: root, CLOUD_ACP_CODEX_BIN: codexFixture };
+  const failing = { ...env, CLOUD_ACP_FIXTURE_CODEX_MODELS: "error" };
+  const session: Partial<SessionRecord> = { selectedModel: "gpt-next", selectedEffort: "ultra" };
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+
+  const listed = await codex.buildSessionConfig(session, env);
+  t.mock.timers.tick(5 * 60_000);
+  assert.deepEqual(await codex.buildSessionConfig(session, failing), listed);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await codex.applyConfigOption(session, "model", "gpt-next", failing), listed);
+  assert.equal(session.selectedEffort, "ultra");
+
+  // With no list at all, the saved effort stays selected until the model changes.
+  const unlisted = { ...failing, CODEX_HOME: join(root, "unlisted") };
+  const { configOptions } = await codex.applyConfigOption(session, "model", "gpt-next", unlisted);
+  assert.deepEqual(values(configOptions, "model"), { current: "gpt-next", all: ["default", "gpt-next"] });
+  assert.deepEqual(values(configOptions, "thought_level"), { current: "ultra", all: ["default", "low", "medium", "high", "xhigh", "ultra"] });
+  await codex.applyConfigOption(session, "thought_level", "ultra", unlisted);
+  assert.equal(session.selectedEffort, "ultra");
+  await codex.applyConfigOption(session, "model", "gpt-small", unlisted);
+  assert.equal(session.selectedEffort, undefined);
+});
+
+test("Codex keeps the launch model and drops an unsupported CLOUD_ACP_CODEX_EFFORT", async (t) => {
+  const { repo } = await makeTempRepo(t);
+  const env = { CLOUD_ACP_CODEX_BIN: codexFixture, CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS: "1", CLOUD_ACP_CODEX_EFFORT: "max" };
+
+  const first = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_CODEX_MODEL: "gpt-small" });
+  const { sessionId } = await first.newSession();
+  await first.prompt(sessionId, "Start");
+  assert.match(first.text.join(""), /"--model","gpt-small","--effort","max"/);
+  await first.close();
+
+  const next = await connectProvider(t, "codex", repo, { ...env, CLOUD_ACP_CODEX_MODEL: "gpt-next" });
+  const { configOptions } = await next.agent.request("session/resume", { sessionId, cwd: repo, mcpServers: [] });
+  assert.equal(values(configOptions, "model").current, "gpt-small");
+  const set = (value: string) => next.agent.request("session/set_config_option", { sessionId, configId: "model", value });
+  await set("gpt-small");
+  await assert.rejects(set("gpt-next"), /Start a new session/);
+
+  const { sessionId: unsupported, configOptions: fresh } = await next.newSession();
+  assert.equal(values(fresh, "thought_level").current, "default");
+  await next.prompt(unsupported, "Start");
+  assert.match(next.text.join(""), /"--model","gpt-next"/);
+  assert.doesNotMatch(next.text.join(""), /--effort/);
+  await next.close();
 });
 
 test("Codex Cloud streams reasoning, command_execution, file_change, mcp_tool_call, and replays transcript on session/load", { timeout: 15_000 }, async (t) => {

@@ -93,6 +93,10 @@ export interface ProviderT3Registration {
   env: Array<{ name: string; value: string; sensitive?: boolean }>;
 }
 
+export interface SessionConfig {
+  configOptions: SessionConfigOption[];
+}
+
 export interface CloudProvider {
   readonly id: ProviderName;
   readonly title: string;
@@ -105,13 +109,13 @@ export interface CloudProvider {
   buildSessionConfig(
     session: Partial<SessionRecord> | undefined,
     env?: NodeJS.ProcessEnv,
-  ): { configOptions: SessionConfigOption[] };
+  ): SessionConfig | Promise<SessionConfig>;
   applyConfigOption(
     session: Partial<SessionRecord>,
     configId: string,
     value: unknown,
     env?: NodeJS.ProcessEnv,
-  ): { configOptions: SessionConfigOption[] };
+  ): SessionConfig | Promise<SessionConfig>;
   buildAuthMethods(
     clientCapabilities: ClientCapabilities | undefined,
     env?: NodeJS.ProcessEnv,

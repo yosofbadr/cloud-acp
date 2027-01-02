@@ -99,9 +99,13 @@ const CLAUDE_EFFORT_LEVELS = [
   { value: "high", name: "High", description: "Deep reasoning for complex coding tasks" },
   { value: "xhigh", name: "Extra High", description: "Extended deep reasoning for difficult tasks" },
   { value: "max", name: "Max", description: "Maximum reasoning effort" },
+  { value: "ultracode", name: "Ultracode", description: "Extra High effort, and Claude can split the work across many agents" },
 ];
 
 const VALID_EFFORTS = new Set(CLAUDE_EFFORT_LEVELS.map((level) => level.value));
+
+// The launch flag only sets Ultracode's effort. Its keyword turns it on for the first turn, and /effort for later ones.
+const ultracodeKeyword = "\n\nultracode";
 
 export function claudeModelOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
   const custom = (env.CLOUD_ACP_CLAUDE_MODELS || "")
@@ -195,12 +199,27 @@ export function buildClaudeSessionConfig(
   return { configOptions };
 }
 
+function pickedSettings(session: Partial<SessionRecord>, env: NodeJS.ProcessEnv): { model?: string; effort?: string } {
+  return {
+    model: session.selectedModel || env.CLOUD_ACP_CLAUDE_MODEL || undefined,
+    effort: session.selectedEffort || env.CLOUD_ACP_CLAUDE_EFFORT || undefined,
+  };
+}
+
+/** A session started elsewhere, or by 0.6.0, keeps its settings until the next pick here. */
+function recordSettingsBaseline(session: Partial<SessionRecord>, env: NodeJS.ProcessEnv): void {
+  const { model, effort } = pickedSettings(session, env);
+  session.appliedModel ??= model ?? "default";
+  session.appliedEffort ??= effort ?? "default";
+}
+
 export function applyClaudeConfigOption(
   session: Partial<SessionRecord>,
   configId: string,
   value: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): { configOptions: SessionConfigOption[] } {
+  if (session.remoteId) recordSettingsBaseline(session, env);
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) {
       throw new Error("Expected a non-empty model value");
@@ -498,6 +517,15 @@ interface WatchOptions {
   suppressUserPrompt?: string;
 }
 
+const settingCommandPattern = /^\/(?:model|effort)(?=\s|$)/;
+
+/** Picks reach the session as commands of their own, so their output is not the reply to the prompt. */
+function isSettingCommand(event: TranscriptEvent, prompt = ""): boolean {
+  if (event.kind === "user") return settingCommandPattern.test(event.text) && event.text !== prompt.trim();
+  return event.kind === "assistant" && settingCommandPattern.test(event.command ?? "") &&
+    event.command !== prompt.trim().match(settingCommandPattern)?.[0];
+}
+
 interface WatchOutcome {
   settled: boolean;
   transcript?: ClaudeTranscript;
@@ -538,6 +566,7 @@ async function watchAndAnswer(
       return { ...outcome, awaitingAnswer: true };
     }
     await turn.emit(`\n\n${answer}\n\n`);
+    await applyChangedSettings(turn, env);
     await sendCloudMessage(turn, env, answer);
     await sleep(followUpDelayMs(env), turn.signal);
     outcome = await watchClaudeUntilDone(turn, env, {
@@ -730,13 +759,10 @@ async function watchClaudeUntilDone(
         consecutiveErrors = 0;
         lastSuccessAt = Date.now();
         warnedTransientErrors = false;
-        if (delta.length > 0) {
-          sawNewEvent = true;
-          quietPolls = 0;
-        } else {
-          quietPolls += 1;
-        }
-        if (delta.some((event) => event.kind === "user")) promptSuppressed = true;
+        const isReply = (event: TranscriptEvent): boolean => !isSettingCommand(event, suppressUserPrompt);
+        if (delta.some(isReply)) sawNewEvent = true;
+        quietPolls = delta.length > 0 ? 0 : quietPolls + 1;
+        if (delta.some((event) => event.kind === "user" && isReply(event))) promptSuppressed = true;
 
         if (relay && (transcript.vmSessionId || transcript.branch || transcript.repo)) {
           await relay.updateMatch({
@@ -775,7 +801,7 @@ async function watchClaudeUntilDone(
 
         const hasEnoughEvents = sawNewEvent && (transcript.events.length > 0 || stoppedBeforePoll);
         // The service can report the session idle before it has picked up the message just sent.
-        const messageUnread = requireNewEvent && transcript.events.at(-1)?.kind === "user" && quietPolls < 3;
+        const messageUnread = requireNewEvent && transcript.events.findLast(isReply)?.kind === "user" && quietPolls < 3;
         const readyToFinish = hasEnoughEvents && !messageUnread && (transcript.turnComplete || stoppedBeforePoll) && activePermissionCount === 0;
 
         if (stoppedBeforePoll && activePermissionCount === 0) {
@@ -877,7 +903,7 @@ function launchCloudPtyCommand(
   const taskArg = "Task:\n" + prompt;
   const extra: string[] = [];
   if (model && model !== "default") extra.push("--model", model);
-  if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort);
+  if (effort && VALID_EFFORTS.has(effort)) extra.push("--effort", effort === "ultracode" ? "xhigh" : effort);
   if (environment && environment !== "default") extra.push("--environment", environment);
   if (permissionMode && permissionMode !== "default") extra.push("--permission-mode", permissionMode);
   if (name) extra.push("-n", name);
@@ -1080,6 +1106,20 @@ async function sendCloudMessage(turn: ProviderTurn, env: NodeJS.ProcessEnv, mess
   }, { signal: turn.signal, budgetMs: launchBudgetMs(env) });
 }
 
+/** A running cloud session keeps its model and effort, so a new pick reaches it as a command. */
+async function applyChangedSettings(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void> {
+  recordSettingsBaseline(turn.session, env);
+  const { model = "default", effort } = pickedSettings(turn.session, env);
+  if (model !== turn.session.appliedModel) {
+    await sendCloudMessage(turn, env, `/model ${model}`);
+    await turn.updateSession?.({ appliedModel: model });
+  }
+  if (effort && VALID_EFFORTS.has(effort) && effort !== turn.session.appliedEffort) {
+    await sendCloudMessage(turn, env, `/effort ${effort}`);
+    await turn.updateSession?.({ appliedEffort: effort });
+  }
+}
+
 async function requireGitHubCheckout(cwd: string): Promise<void> {
   const root = await execFile("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 15_000 })
     .then((result) => result.stdout.trim())
@@ -1158,6 +1198,7 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
       const verb = (attachMatch[1] || "attach").toLowerCase();
       const forceWatch = verb === "watch" || /--watch/i.test(trimmed);
       const remoteId = attachMatch[2];
+      recordSettingsBaseline(turn.session, env);
       await turn.remember(remoteId);
       turn.remoteId = remoteId;
       if (attachMatch[3]) await turn.updateSession?.({ unattended: true });
@@ -1204,6 +1245,7 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
       return;
     }
 
+    await applyChangedSettings(turn, env);
     await sendCloudMessage(turn, env, turn.prompt);
 
     const canPoll = env.CLOUD_ACP_WAIT_REPLY !== "0" && (await isGitRepoWithOrigin(turn.cwd));
@@ -1227,12 +1269,11 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
     const gitNotice = await checkLocalGitCloudNotice(turn.cwd, "Claude Cloud");
     if (gitNotice) await turn.emit(gitNotice + "\n\n");
   }
-  const brief = `${turn.prompt}\n\n${UNATTENDED_NOTE}`;
+  const { model: launchModel, effort: launchEffort } = pickedSettings(turn.session, env);
+  const brief = `${turn.prompt}${launchEffort === "ultracode" ? ultracodeKeyword : ""}\n\n${UNATTENDED_NOTE}`;
   const launchPrompt = isolated
     ? `${brief}\n\n(Branch for this cloud session: \`${isolated.branch}\`, based on \`${isolated.baseRef}\`. Commit and push finished work to \`${isolated.branch}\`.)`
     : brief;
-  const launchModel = turn.session.selectedModel || env.CLOUD_ACP_CLAUDE_MODEL || undefined;
-  const launchEffort = turn.session.selectedEffort || env.CLOUD_ACP_CLAUDE_EFFORT || undefined;
   const launchEnv = turn.session.selectedEnvironment || env.CLOUD_ACP_CLAUDE_ENV || undefined;
   const launchName = env.CLOUD_ACP_DISABLE_SESSION_NAME === "1" ? undefined : sessionNameFromPrompt(turn.prompt);
   const pty = launchCloudPtyCommand(binary, launchPrompt, {
@@ -1248,6 +1289,8 @@ export async function runClaudeTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv):
     await turn.remember(id);
     await turn.updateSession?.({
       unattended: true,
+      appliedModel: launchModel ?? "default",
+      appliedEffort: launchEffort === "ultracode" ? "xhigh" : launchEffort ?? "default",
       ...(isolated ? { repo: isolated.repo, branch: isolated.branch, baseRef: isolated.baseRef } : {}),
     });
     sessionId = id;

@@ -9,13 +9,13 @@ See [providers guide](providers.md) for the full 6-provider capability matrix, a
 | Capability | Claude Cloud | Codex Cloud |
 | --- | --- | --- |
 | Start new session from ACP client | Yes (`claude --cloud -n <title>` in PTY) | Yes (`codex exec --cloud --json`) |
-| Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, optional `--environment`) | Selectable models (`default`, `gpt-5.4`, `gpt-5.3-codex`, `o4-mini`, or `CLOUD_ACP_CODEX_MODELS`), `low`–`xhigh` effort, optional `--env` |
+| Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, `ultracode`, optional `--environment`) | Models and effort levels reported by the local Codex CLI (or `CLOUD_ACP_CODEX_MODELS`), optional `--env` |
 | Stream tool calls & replies | `<1s` via hook relay, `~0.6s` via cloud RPC, with `--teleport` fallback | Streaming JSON events (`reasoning`, `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `agent_message`) |
 | Native Allow/Deny approval cards | Yes via `PermissionRequest` hook -> ACP `session/request_permission` (plus `requires_action` alerts without hooks) | CLI exits on approval required |
 | Images in your prompt | Encrypted on a hidden ref (`refs/cloud-acp/images/*`) of the checkout's `origin`, removed when the turn ends | N/A |
 | Inline screenshots & images | Decoded from `tool_result` blocks to `~/.cloud-acp/claude/media/` | N/A |
 | Attach to existing session | Yes (`attach <url>` / `watch <url>`) | Yes (`attach <thread_id>` / `resume <thread_id>`) |
-| Follow-up messages | Yes (`claude -p --cloud <id>`) + live/polled reply | Yes (`codex exec --cloud resume`) |
+| Follow-up messages | Yes (`claude -p --cloud <id>`) + live/polled reply. A model or effort picked mid-session is sent first as `/model` or `/effort` | Yes (`codex exec --cloud resume`) |
 | `session/list` and `session/load` | Yes (merges active cloud sessions + catches up after sleep) | Yes (replays locally persisted multi-turn transcripts) |
 | Auto-list web/mobile sessions without URLs | Yes (`list --cloud`, `sync --discover`, and ACP `session/list` via `claude` control RPC) | Not exposed by CLI |
 

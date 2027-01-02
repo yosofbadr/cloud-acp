@@ -22,7 +22,12 @@ export interface SessionRecord {
   prUrl?: string | null;
   prNumber?: number | null;
   selectedModel?: string;
+  /** Model the remote session started with, for providers that cannot change it later. */
+  launchModel?: string;
   selectedEffort?: string;
+  /** What the cloud session last ran with, so a later pick is sent to it once. */
+  appliedModel?: string;
+  appliedEffort?: string;
   selectedEnvironment?: string;
   providerOptions?: Record<string, string>;
   syncedEventCount?: number;
@@ -90,6 +95,7 @@ export class Sessions {
   readonly transcriptsDirectory: string;
   readonly mediaDirectory: string;
   private readonly ephemeral: Map<string, SessionRecord>;
+  private lastWrite: Promise<void> = Promise.resolve();
 
   constructor(directory: string) {
     this.directory = directory;
@@ -129,7 +135,10 @@ export class Sessions {
       return;
     }
     this.ephemeral.delete(session.sessionId);
-    await writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory);
+    // In order, so a slower write of an older state never lands last.
+    const write = this.lastWrite.then(() => writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory));
+    this.lastWrite = write.catch(() => {});
+    await write;
   }
 
   async pruneEmpty(): Promise<number> {

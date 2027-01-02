@@ -854,7 +854,7 @@ async function runProviderLogin(provider: ProviderName): Promise<void> {
 async function serve(provider: ProviderName): Promise<void> {
   const impl = getProvider(provider);
   const sessions = new Sessions(join(stateRoot(), provider));
-  const active = new Map<string, AbortController>();
+  const active = new Map<string, { controller: AbortController; session: Promise<SessionRecord> }>();
   let clientShowsForms = false;
 
   function validateWorkspace({ cwd }: { cwd: string }): string {
@@ -886,7 +886,7 @@ async function serve(provider: ProviderName): Promise<void> {
       const session = await sessions.create(validateWorkspace(params));
       return {
         sessionId: session.sessionId,
-        ...impl.buildSessionConfig(session, process.env),
+        ...(await impl.buildSessionConfig(session, process.env)),
       };
     })
     .onRequest("session/list", async ({ params }) => {
@@ -917,9 +917,10 @@ async function serve(provider: ProviderName): Promise<void> {
       return impl.buildSessionConfig(session, process.env);
     })
     .onRequest("session/set_config_option", async ({ params }) => {
-      const session = await getSession(params.sessionId);
+      // A running turn saves its own record, so the pick goes into that one.
+      const session = await (active.get(params.sessionId)?.session ?? getSession(params.sessionId));
       try {
-        const updated = impl.applyConfigOption(session, params.configId, params.value, process.env);
+        const updated = await impl.applyConfigOption(session, params.configId, params.value, process.env);
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
@@ -943,9 +944,10 @@ async function serve(provider: ProviderName): Promise<void> {
       if (!text.trim() && images.length === 0) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
 
       const controller = new AbortController();
-      active.set(sessionId, controller);
+      const loading = getSession(sessionId);
+      active.set(sessionId, { controller, session: loading });
       try {
-        const session = await getSession(sessionId);
+        const session = await loading;
         const sessionCwd = session.cwd;
         if (!sessionCwd) {
           throw acp.RequestError.invalidParams(undefined, "Session has no workspace path");
@@ -1012,7 +1014,7 @@ async function serve(provider: ProviderName): Promise<void> {
       }
     })
     .onNotification("session/cancel", ({ params }) => {
-      active.get(params.sessionId)?.abort();
+      active.get(params.sessionId)?.controller.abort();
     });
 
   const stream = acp.ndJsonStream(
@@ -1021,7 +1023,7 @@ async function serve(provider: ProviderName): Promise<void> {
   );
   const connection = agent.connect(stream);
   const disconnect = (): void => {
-    for (const controller of active.values()) controller.abort();
+    for (const { controller } of active.values()) controller.abort();
   };
   connection.signal.addEventListener("abort", disconnect, { once: true });
   await connection.closed;

@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { appendFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
 const claudeId = "session_Test123";
@@ -21,6 +22,39 @@ if (args[0] === "auth" && args[1] === "login") {
   console.log("fixture claude auth login ok");
 } else if (args[0] === "login" && args.length === 1) {
   console.log("fixture codex login ok");
+} else if (args[0] === "app-server") {
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "unsupported") process.exit(2);
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "hang") {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 60_000);
+  }
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_LOG) await appendFile(process.env.CLOUD_ACP_FIXTURE_CODEX_LOG, `${process.pid}\n`, "utf8");
+  const efforts = (...levels: string[]) => levels.map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+  const pages: Record<string, unknown> = {
+    first: {
+      data: [
+        { id: "gpt-next", model: "gpt-next", displayName: "GPT-Next", description: "Newest", hidden: false, supportedReasoningEfforts: efforts("low", "xhigh", "ultra") },
+        { id: "gpt-internal", model: "gpt-internal", displayName: "Internal", hidden: true, supportedReasoningEfforts: efforts("low") },
+      ],
+      nextCursor: "page2",
+    },
+    page2: {
+      data: [{ id: "gpt-small", model: "gpt-small", displayName: "GPT-Small", description: "Fast", hidden: false, supportedReasoningEfforts: efforts("low", "max") }],
+      nextCursor: null,
+    },
+  };
+  for await (const line of createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "hang") continue;
+    if (message.method === "model/list" && process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "error") {
+      console.log(JSON.stringify({ id: message.id, error: { code: -32601, message: "Method not found" } }));
+    } else if (message.method === "initialize") {
+      console.log(JSON.stringify({ method: "configWarning", params: {} }));
+      console.log(JSON.stringify({ id: message.id, result: {} }));
+    } else if (message.method === "model/list") {
+      console.log(JSON.stringify({ id: message.id, result: pages[message.params.cursor ?? "first"] }));
+    }
+  }
 } else if (args[0] === "exec") {
   const resumed = args.includes("resume");
   if (process.env.CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS === "1") {
@@ -362,10 +396,19 @@ if (args[0] === "auth" && args[1] === "login") {
   for await (const chunk of process.stdin) input += chunk;
   const stateFile = process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE;
   if (stateFile) {
-    const state = JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; replies?: string[]; sent?: string[] };
+    const state = JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; replies?: string[]; sent?: string[]; busy?: boolean; rejects?: string };
+    if (state.rejects === input) {
+      console.log(JSON.stringify({ ok: false, error: `Rejected ${input}` }));
+      process.exit(1);
+    }
     const sent = [...(state.sent ?? []), input];
-    const [reply = "Done.", ...replies] = state.replies ?? [];
-    const entries = [
+    const setting = input.match(/^(\/(?:model|effort)) (.+)$/);
+    const [reply = "Done.", ...replies] = setting ? ["", ...state.replies ?? []] : state.replies ?? [];
+    const entries = setting ? [
+      ...state.entries,
+      { type: "system", subtype: "local_command", uuid: `sent-${sent.length}`, content: `<command-name>${setting[1]}</command-name>\n<command-args>${setting[2]}</command-args>` },
+      { type: "system", subtype: "local_command", uuid: `reply-${sent.length}`, content: `<local-command-stdout>Set ${setting[1]} to ${setting[2]}</local-command-stdout>` },
+    ] : state.busy ? state.entries : [
       ...state.entries,
       { type: "user", uuid: `sent-${sent.length}`, message: { role: "user", content: input } },
       { type: "assistant", uuid: `reply-${sent.length}`, message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: reply }] } },
