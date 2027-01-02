@@ -362,10 +362,19 @@ if (args[0] === "auth" && args[1] === "login") {
   for await (const chunk of process.stdin) input += chunk;
   const stateFile = process.env.CLOUD_ACP_FIXTURE_RPC_STATE_FILE;
   if (stateFile) {
-    const state = JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; replies?: string[]; sent?: string[] };
+    const state = JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; replies?: string[]; sent?: string[]; busy?: boolean; rejects?: string };
+    if (state.rejects === input) {
+      console.log(JSON.stringify({ ok: false, error: `Rejected ${input}` }));
+      process.exit(1);
+    }
     const sent = [...(state.sent ?? []), input];
-    const [reply = "Done.", ...replies] = state.replies ?? [];
-    const entries = [
+    const setting = input.match(/^(\/(?:model|effort)) (.+)$/);
+    const [reply = "Done.", ...replies] = setting ? ["", ...state.replies ?? []] : state.replies ?? [];
+    const entries = setting ? [
+      ...state.entries,
+      { type: "system", subtype: "local_command", uuid: `sent-${sent.length}`, content: `<command-name>${setting[1]}</command-name>\n<command-args>${setting[2]}</command-args>` },
+      { type: "system", subtype: "local_command", uuid: `reply-${sent.length}`, content: `<local-command-stdout>Set ${setting[1]} to ${setting[2]}</local-command-stdout>` },
+    ] : state.busy ? state.entries : [
       ...state.entries,
       { type: "user", uuid: `sent-${sent.length}`, message: { role: "user", content: input } },
       { type: "assistant", uuid: `reply-${sent.length}`, message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: reply }] } },

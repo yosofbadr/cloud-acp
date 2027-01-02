@@ -11,7 +11,7 @@ Cloud sessions clone from GitHub, so any commit the task depends on must be push
 
 ## 2. Delegate through T3 Code's `Claude Cloud` provider
 
-1. Call `orchestrator_capabilities` once to confirm the `Claude Cloud` provider ID (typically `acpRegistry_claude_cloud`) and its advertised Anthropic models (`opus`, `sonnet`, `haiku`) and reasoning effort levels (`thought_level`: `low`, `medium`, `high`, `xhigh`, `max`).
+1. Call `orchestrator_capabilities` once to confirm the `Claude Cloud` provider ID (typically `acpRegistry_claude_cloud`) and its advertised Anthropic models (`opus`, `sonnet`, `haiku`) and reasoning effort levels (`thought_level`: `low`, `medium`, `high`, `xhigh`, `max`, `ultracode`).
 2. Launch independent tasks in parallel with `delegate_task`:
    - `target`: `{ providerInstanceId: "acpRegistry_claude_cloud", model: "opus", options: { thought_level: "high" } }` (use `sonnet` with `low`/`medium` for lightweight command runs).
    - `mode`: `"async"`.

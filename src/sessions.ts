@@ -93,6 +93,7 @@ export class Sessions {
   readonly transcriptsDirectory: string;
   readonly mediaDirectory: string;
   private readonly ephemeral: Map<string, SessionRecord>;
+  private lastWrite: Promise<void> = Promise.resolve();
 
   constructor(directory: string) {
     this.directory = directory;
@@ -132,7 +133,10 @@ export class Sessions {
       return;
     }
     this.ephemeral.delete(session.sessionId);
-    await writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory);
+    // In order, so a slower write of an older state never lands last.
+    const write = this.lastWrite.then(() => writeJsonAtomic(join(this.directory, session.sessionId + ".json"), session, this.directory));
+    this.lastWrite = write.catch(() => {});
+    await write;
   }
 
   async pruneEmpty(): Promise<number> {

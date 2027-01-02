@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -179,6 +179,131 @@ test("model and effort picks reach a running Claude session once, and Ultracode 
   await client.close();
 });
 
+test("Ultracode configured by environment reaches the follow-ups once", {
+  timeout: 20_000,
+  skip: !hasPtyLaunch,
+}, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, "Done.");
+  const client = await connect(t, "claude", await githubCheckout(t), {
+    ...cloud.env,
+    CLOUD_ACP_CLAUDE_EFFORT: "ultracode",
+    CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS: "1",
+  });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "Audit the app");
+  await client.prompt(sessionId, "Fix them");
+  await client.prompt(sessionId, "Check again");
+  assert.deepEqual(await cloud.sent(), ["/effort ultracode", "Fix them", "Check again"]);
+  await client.close();
+});
+
+test("an attached Claude session keeps its settings until the first pick, which is sent", { timeout: 20_000 }, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, "Done.");
+  const client = await connect(t, "claude", cwd, { ...cloud.env, CLOUD_ACP_CLAUDE_EFFORT: "ultracode" });
+  const { sessionId } = await client.newSession();
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "haiku" });
+  await client.prompt(sessionId, "attach session_Test123");
+  await client.prompt(sessionId, "Fix them");
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "high" });
+  await client.prompt(sessionId, "Check again");
+  assert.deepEqual(await cloud.sent(), ["Fix them", "/model sonnet", "/effort high", "Check again"]);
+  await client.close();
+});
+
+test("a pick made while a question is open is sent before the answer, and so is going back to the default", { timeout: 20_000 }, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, questionBlock([{ question: "Where?", options: ["Server", "Device"] }]));
+  const pick = (value: string) => client.agent.request("session/set_config_option", { sessionId, configId: "model", value });
+  const client = await connect(t, "claude", cwd, cloud.env, async () => {
+    await pick("sonnet");
+    return { action: "accept", content: { q1: "Server" } };
+  });
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "watch session_Test123");
+  await pick("default");
+  await client.prompt(sessionId, "Check again");
+  assert.deepEqual(await cloud.sent(), [
+    "/model sonnet", "Answers to your questions:\n- Where?\n  Server", "/model default", "Check again",
+  ]);
+  await client.close();
+});
+
+test("a session record from 0.6.0 sends the first pick made after the upgrade", { timeout: 20_000 }, async (t) => {
+  const cwd = await githubCheckout(t);
+  const cloud = await askingSession(await workspace(t), "Done.");
+  const sessionId = "11111111-2222-4333-8444-555555555555";
+  await mkdir(join(cwd, "state", "claude"), { recursive: true });
+  await writeFile(join(cwd, "state", "claude", `${sessionId}.json`), JSON.stringify({
+    sessionId, cwd, updatedAt: "2026-12-26T20:00:00.000Z", remoteId: "session_Test123", selectedModel: "opus",
+  }));
+  const client = await connect(t, "claude", cwd, cloud.env);
+  await client.agent.request("session/resume", { sessionId, cwd, mcpServers: [] });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "ultracode" });
+  await client.prompt(sessionId, "Check again");
+  assert.deepEqual(await cloud.sent(), ["/model sonnet", "/effort ultracode", "Check again"]);
+  await client.close();
+});
+
+test("a pick whose command fails is sent again with the next prompt", { timeout: 20_000 }, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, "Done.");
+  const client = await connect(t, "claude", cwd, cloud.env);
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "attach session_Test123");
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "max" });
+  await cloud.update({ rejects: "/effort max" });
+  await assert.rejects(client.prompt(sessionId, "Fix them"), /Rejected \/effort max/);
+  await cloud.update({ rejects: undefined });
+  await client.prompt(sessionId, "Fix them");
+  assert.deepEqual(await cloud.sent(), ["/model sonnet", "/effort max", "Fix them"]);
+  await client.close();
+});
+
+test("a follow-up waits past the output of its model and effort commands, and keeps a pick made meanwhile", { timeout: 20_000 }, async (t) => {
+  const cwd = await githubCheckout(t);
+  const cloud = await askingSession(await workspace(t), "Done.");
+  const client = await connect(t, "claude", cwd, cloud.env);
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "attach session_Test123");
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "max" });
+  await cloud.update({ busy: true });
+  client.text.length = 0;
+  const shown = new Promise<void>((resolve) => {
+    client.onChunk.add((chunk) => { if (chunk.includes("Set /effort to max")) resolve(); });
+  });
+  let finished = false;
+  const running = client.prompt(sessionId, "Fix them").finally(() => { finished = true; });
+  await shown;
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "low" });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal(finished, false);
+
+  await cloud.update({
+    busy: false,
+    entries: [
+      ...(await cloud.read()).entries,
+      { type: "user", uuid: "late-1", message: { role: "user", content: "Fix them" } },
+      { type: "assistant", uuid: "late-2", message: { role: "assistant", model: "claude-sonnet-5-6", content: [{ type: "text", text: "Fixed." }] } },
+    ],
+  });
+  await running;
+  assert.match(client.text.join(""), /Fixed\./);
+  assert.doesNotMatch(client.text.join(""), /Cloud task:/);
+  await client.close();
+
+  const next = await connect(t, "claude", cwd, cloud.env);
+  await next.agent.request("session/resume", { sessionId, cwd, mcpServers: [] });
+  await next.prompt(sessionId, "Check again");
+  assert.deepEqual(await cloud.sent(), ["/model sonnet", "/effort max", "Fix them", "/effort low", "Check again"]);
+  await next.close();
+});
+
 async function githubCheckout(t: TestContext): Promise<string> {
   const root = await workspace(t);
   const origin = join(root, "origin.git");
@@ -346,13 +471,19 @@ async function askingSession(cwd: string, message: string, replies: string[] = [
     ],
     replies,
   }), "utf8");
+  const read = async () => JSON.parse(await readFile(stateFile, "utf8")) as { entries: unknown[]; sent?: string[] };
   return {
     env: {
       CLOUD_ACP_POLL_MS: "50",
       CLOUD_ACP_FIXTURE_CLOUD_RPC: "1",
       CLOUD_ACP_FIXTURE_RPC_STATE_FILE: stateFile,
     },
-    sent: async () => (JSON.parse(await readFile(stateFile, "utf8")) as { sent?: string[] }).sent ?? [],
+    read,
+    update: async (patch: Record<string, unknown>) => {
+      await writeFile(`${stateFile}.next`, JSON.stringify({ ...await read(), ...patch }), "utf8");
+      await rename(`${stateFile}.next`, stateFile);
+    },
+    sent: async () => (await read()).sent ?? [],
   };
 }
 

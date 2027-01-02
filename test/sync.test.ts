@@ -110,15 +110,25 @@ test("slash commands answered by Claude Code itself show their output", () => {
     local("<local-command-stdout>Ultracode on (this session only)</local-command-stdout>"),
     command("/compact"),
     command("<local-command-stdout>Compacted </local-command-stdout>"),
-    local("/cost"),
+    command("<command-name>/usage</command-name>"),
     local("<local-command-stdout>Total cost: $1</local-command-stdout>"),
   ];
   const shown = ["## Context Usage", "Ultracode on (this session only)", "Compacted", "Total cost: $1"];
   const texts = (events: TranscriptEvent[]) => events.flatMap((event) => event.kind === "assistant" ? [event.text] : []);
   const { events, turnComplete } = parseClaudeTranscriptRecords(records);
   assert.deepEqual([texts(events), turnComplete], [shown, true]);
-  // A teleported copy ends with the /cost that reading it ran.
-  assert.deepEqual(texts(parseClaudeTranscript(records.map((record) => JSON.stringify(record)).join("\n")).events), shown.slice(0, 3));
+
+  const teleported = (...added: unknown[]) => parseClaudeTranscript([...records, ...added].map((record) => JSON.stringify(record)).join("\n"));
+  for (const probe of ["/usage", "/cost", "/stats"]) {
+    const copy = teleported(
+      { ...command("<local-command-caveat>Caveat</local-command-caveat>"), isMeta: true },
+      command(`<command-name>${probe}</command-name>\n            <command-message>${probe.slice(1)}</command-message>`),
+      local("<local-command-stdout>Estimated cost: $0</local-command-stdout>"),
+      { type: "last-prompt" },
+    );
+    assert.deepEqual([texts(copy.events), copy.turnComplete], [shown, true], probe);
+  }
+  assert.deepEqual(texts(teleported(command("<command-name>/usage</command-name>")).events), shown);
 
   const waiting = parseClaudeTranscriptRecords([command("<command-message>review</command-message>\n<command-name>/review</command-name>")]);
   assert.deepEqual([waiting.events, waiting.turnComplete], [[], false]);
