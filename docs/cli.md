@@ -6,28 +6,34 @@
 # Run as an ACP agent over stdio (used by T3 Code, Zed, Neovim, etc.)
 cloud-acp claude
 cloud-acp codex
+cloud-acp cursor
+cloud-acp jules
+cloud-acp copilot
+cloud-acp devin
 
-# Run interactive terminal login (also invoked by ACP Terminal Auth)
+# Run interactive terminal login (for CLI-authenticated providers)
 cloud-acp claude --login
 cloud-acp codex --login
+cloud-acp jules --login
+cloud-acp copilot --login
 
 # Automated setup and diagnostics
-cloud-acp setup [--install] [--codex] [--force] [--dry-run] [--no-funnel] [--no-service] [--no-t3] [--no-skills]
+cloud-acp setup [--install] [--providers claude,codex,cursor,jules,copilot,devin] [--codex] [--cursor] [--jules] [--copilot] [--devin] [--force] [--dry-run] [--no-funnel] [--no-service] [--no-t3] [--no-skills]
 cloud-acp doctor [--cwd <path>] [--json]
 
-# Hook and approval relay daemon
+# Hook and approval relay daemon (Claude Cloud)
 cloud-acp relay [--port <n>] [--host 127.0.0.1] [--print-config]
 cloud-acp relay install|uninstall|status
 
 # Install secret-free Claude Cloud hooks into a repository
 cloud-acp init-hooks [repo_path]
 
-# Open, inspect, or watch existing and CI-triggered Claude Cloud sessions
+# Open, inspect, or watch existing and CI-triggered cloud sessions
 cloud-acp open <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <title>] [--dry-run]
 cloud-acp watch-github [owner/repo] [--workflow <file>] [--failures-only] [--issues] [--watch [seconds]] [--register-only]
 cloud-acp fetch <url|session_id> [--cwd <path>] [--json]
 cloud-acp register <url|session_id> [--cwd <path>] [--repo <owner/repo>] [--title <title>]
-cloud-acp list [--cloud] [--all] [--include-bridge] [--cwd <path>] [--json]
+cloud-acp list [--provider <claude|codex|cursor|jules|copilot|devin|all>] [--cloud] [--all] [--include-bridge] [--cwd <path>] [--json]
 cloud-acp sync [--discover] [--all] [--watch [seconds]] [--dry-run]
 cloud-acp t3-provider
 ```
@@ -68,5 +74,12 @@ cloud-acp t3-provider
 | `CLOUD_ACP_RELAY_URL` / `CLOUD_ACP_RELAY_PORT` | `http://127.0.0.1:47891` | Local hook & approval relay endpoint |
 | `CLOUD_ACP_HOOK_SECRET` | `~/.cloud-acp/relay-secret` | Bearer secret shared between the local relay and Claude Cloud Environment variables |
 | `CLOUD_ACP_DISABLE_RELAY` | `0` | Set to `1` to disable local relay subscription and use polling only |
-| `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `t3` / `gh` | Override CLI binary paths |
+| `CLOUD_ACP_CLAUDE_BIN` / `CLOUD_ACP_CODEX_BIN` / `CLOUD_ACP_JULES_BIN` / `CLOUD_ACP_T3_BIN` / `CLOUD_ACP_GH_BIN` | `claude` / `codex` / `jules` / `t3` / `gh` | Override CLI binary paths |
+| `CURSOR_AGENTS_API_KEY` / `CURSOR_API_KEY` | unset | API key for Cursor Cloud Agents (`api.cursor.com`) |
+| `CLOUD_ACP_CURSOR_API_VERSION` / `CLOUD_ACP_CURSOR_MODEL` / `CLOUD_ACP_CURSOR_MODELS` / `CLOUD_ACP_CURSOR_AUTO_PR` | `v0` / `default` / `1` | Cursor Cloud API version (`v0` or `v1`), models, and auto-PR toggle |
+| `JULES_API_KEY` | unset | API key (`X-Goog-Api-Key`) for Google Jules `v1alpha` REST API |
+| `CLOUD_ACP_JULES_AUTOMATION_MODE` / `CLOUD_ACP_JULES_REQUIRE_PLAN_APPROVAL` | `AUTO_CREATE_PR` / `0` | Google Jules PR automation and ACP plan approval toggle |
+| `CLOUD_ACP_COPILOT_BASE_BRANCH` / `CLOUD_ACP_COPILOT_AGENT` / `CLOUD_ACP_COPILOT_AGENTS` | `default` / unset | GitHub Copilot Cloud base branch and `.github/agents/<name>.md` custom agents |
+| `DEVIN_API_KEY` | unset | Bearer API key for Devin Cloud (`api.devin.ai/v1`) |
+| `CLOUD_ACP_DEVIN_MAX_ACU` / `CLOUD_ACP_DEVIN_PLAYBOOK` / `CLOUD_ACP_DEVIN_PLAYBOOKS` | unset | Devin Cloud ACU cap and playbook choices |
 | `CLOUD_ACP_T3_PROVIDER` | auto-detected | Override the T3 Code provider instance ID |

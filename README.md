@@ -2,13 +2,13 @@
 
 # cloud-acp
 
-Run Claude Code Cloud and Codex Cloud sessions inside [T3 Code](https://t3.codes), Zed or any other [ACP](https://agentclientprotocol.com) client. Start cloud tasks from the model picker, watch live progress and screenshots, answer approval cards in your thread, and let parent threads wake up automatically when a cloud session finishes.
+Run cloud coding agents inside [T3 Code](https://t3.codes), Zed or any other [ACP](https://agentclientprotocol.com) client. Supports **Claude Cloud**, **Codex Cloud**, **Cursor Cloud**, **Google Jules**, **GitHub Copilot Cloud** and **Devin Cloud** through their official CLIs and REST APIs.
 
 ![Claude Cloud session running inside T3 Code with a decoded preview screenshot and live command approval](docs/images/hero.webp)
 
 ## Install
 
-You need Node.js 22+ on macOS or Linux (Windows works under WSL) and the `claude` CLI signed in with `claude auth login`.
+You need Node.js 22+ on macOS or Linux (Windows works under WSL) and at least one supported cloud provider login or API key.
 
 **Easiest way (in T3 Code):** open a thread and paste this prompt:
 
@@ -25,30 +25,33 @@ cloud-acp setup --install
 cloud-acp doctor
 ```
 
-That installs the CLI and agent skills, registers **Claude Cloud** in T3 Code, starts the local hook relay in the background, and sets up Tailscale Funnel if you have it. Then paste the two printed env vars (`CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET`) once into your environment at [claude.ai/code](https://claude.ai/code), and run `cloud-acp init-hooks` inside any repo you want live approvals on.
+`setup --install` registers **Claude Cloud** plus any API-key cloud providers you already have configured (pass `--codex`, `--copilot` or `--providers claude,codex,cursor,jules` for more; unconfigured providers are never added to your picker). For Claude Cloud live approvals, paste the printed `CLOUD_ACP_HOOK_URL` and `CLOUD_ACP_HOOK_SECRET` at [claude.ai/code](https://claude.ai/code) and run `cloud-acp init-hooks` in your repo.
 
-For Zed, Neovim, Codex Cloud or Cloudflare Tunnel setup, see [setup guide](docs/setup.md).
+## Supported providers
+
+| Provider | Command | Auth / Backend |
+| --- | --- | --- |
+| **Claude Cloud** | `cloud-acp claude` | `claude auth login` (`claude --cloud` + control RPC + hook relay) |
+| **Codex Cloud** | `cloud-acp codex` | `codex login` (`codex exec --cloud --json` with tool/thought streaming) |
+| **Cursor Cloud** | `cloud-acp cursor` | `CURSOR_AGENTS_API_KEY` or `CURSOR_API_KEY` (`api.cursor.com` v0 & v1) |
+| **Google Jules** | `cloud-acp jules` | `JULES_API_KEY` (`jules.googleapis.com/v1alpha`) or `@google/jules` CLI |
+| **GitHub Copilot Cloud** | `cloud-acp copilot` | `gh auth login` (`gh agent-task` + `gh pr comment`; requires paid Copilot plan) |
+| **Devin Cloud** | `cloud-acp devin` | `DEVIN_API_KEY` (`api.devin.ai/v1`) |
+
+See [providers guide](docs/providers.md) for per-provider setup, capabilities, limits and investigated non-cloud surfaces (Grok Build, Google Colab, etc.).
 
 ## How to use it
 
-- **Start a cloud session:** pick **Claude Cloud** in T3 Code's model picker, choose an Anthropic model (`Opus`, `Sonnet` or `Haiku`) and effort level, and send your task.
-- **Follow or discover cloud sessions:** paste any `https://claude.ai/code/session_...` URL into a thread, or run `cloud-acp list --cloud` / `cloud-acp sync --discover` to pull in active sessions started on your phone or browser.
-- **Answer approvals in your thread:** with hooks installed, permission prompts from the cloud VM pop up as normal Allow/Deny cards in T3 Code instead of sitting unseen on `claude.ai/code`.
-- **Open CI runs:** run `cloud-acp watch-github owner/repo --failures-only` to open failed CI cloud sessions straight in T3 Code. See [all commands](docs/cli.md).
-
-| Same session in T3 Code | Running on `claude.ai/code` |
-| --- | --- |
-| ![Real Claude Cloud session opened inside T3 Code](docs/images/t3-cloud-session.webp) | ![The exact same session running on claude.ai/code](docs/images/claude-web-session.webp) |
-
-![Claude Cloud and Codex Cloud in T3 Code's model picker with effort levels](docs/images/model-picker.webp)
+- **Start a cloud session:** pick any configured cloud provider in T3 Code's model picker, choose a model or provider option, and send your task.
+- **Follow or list cloud sessions:** paste a session URL (`watch <url>` / `attach <url>`) or run `cloud-acp list --provider <name|all> --cloud`.
+- **Approve actions in your thread:** Claude Cloud `PermissionRequest` hooks and Google Jules plan approvals render as native Allow/Deny cards in your ACP client.
+- **Open CI runs:** run `cloud-acp watch-github owner/repo --failures-only` to open failed CI Claude Cloud sessions in T3 Code. See [all commands](docs/cli.md).
 
 ## Good to know
 
-- Everything runs through the official `claude` and `codex` CLIs using your existing login. Nothing touches private APIs or extracts credentials.
-- Committed hook files (`.claude/hooks/cloud-acp-hook.mjs`) contain no secrets or URLs and do nothing locally.
-- If your computer sleeps or the relay is offline, permission prompts fall back to `claude.ai/code` automatically and transcripts catch up when you return.
-- Screenshots Claude reads on the cloud VM are decoded into `~/.cloud-acp/claude/media/` so they render inline instead of showing broken remote `/tmp` paths.
-- Live listing and sub-second transcript sync use `claude`'s built-in `stream-json` control protocol with automatic fallback to `--teleport` if the CLI changes.
+- Everything uses official documented vendor CLIs and APIs. Nothing scrapes web cookies, extracts private credentials or bypasses auth.
+- `cloud-acp setup --install` only enables providers you actually configured, keeping your model picker clean.
+- Claude Cloud screenshots are decoded into `~/.cloud-acp/claude/media/` so they render inline.
 
 ## Develop
 
@@ -57,6 +60,6 @@ npm ci
 npm run check && npm test
 ```
 
-[Setup guide](docs/setup.md) · [CLI & config](docs/cli.md) · [How it works](docs/how-it-works.md) · [MIT License](LICENSE)
+[Providers guide](docs/providers.md) · [Setup guide](docs/setup.md) · [CLI & config](docs/cli.md) · [How it works](docs/how-it-works.md) · [MIT License](LICENSE)
 
 More tools by [Yosof Badr](https://yosofbadr.com).

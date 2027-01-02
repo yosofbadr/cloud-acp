@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFile as execFileCallback, spawn } from "node:child_process";
+import { execFile as execFileCallback } from "node:child_process";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -9,7 +9,6 @@ import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
-import { listCloudSessions } from "./claude-cloud-client.js";
 import {
   claudeLink,
   defaultWorkspaceRoots,
@@ -22,16 +21,14 @@ import {
   resolveRepoForSession,
 } from "./claude-transcript.js";
 import { syncGithubCloudSessions } from "./github-watch.js";
-import { installHooksInRepo } from "./hooks.js";
 import {
-  applyClaudeConfigOption,
-  applyCodexConfigOption,
-  buildClaudeSessionConfig,
-  buildCodexSessionConfig,
-  loaders,
-  providers,
+  PROVIDER_NAMES,
+  getProvider,
+  isProviderName,
   type ProviderName,
-} from "./providers.js";
+  type RemoteSessionSummary,
+} from "./providers/index.js";
+import { installHooksInRepo } from "./hooks.js";
 import {
   DEFAULT_RELAY_HOST,
   DEFAULT_RELAY_PORT,
@@ -61,17 +58,18 @@ import {
 
 const execFile = promisify(execFileCallback);
 const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+const providerListText = PROVIDER_NAMES.join("|");
 const usage = `Usage:
-  cloud-acp <codex|claude> [--login]               Run as an ACP agent over stdio (or run interactive CLI login)
+  cloud-acp <${providerListText}> [--login]  Run as an ACP agent over stdio (or run interactive CLI login)
   cloud-acp setup [--install] [options]            Check prerequisites or configure everything automatically
-  cloud-acp doctor [--json]                        Verify CLI, relay, HTTPS tunnel, T3 provider, and repo hooks
+  cloud-acp doctor [--json]                        Verify CLIs, API keys, relay, HTTPS tunnel, T3 providers, and hooks
   cloud-acp relay [install|uninstall|status]       Run or manage the background hook & approval relay
   cloud-acp init-hooks [repo_path]                 Install secret-free Claude Cloud hooks into a repo
-  cloud-acp open <url|session_id> [options]        Register and open a cloud session in T3 Code
+  cloud-acp open <url|session_id> [options]        Register and open a Claude Cloud session in T3 Code
   cloud-acp watch-github [owner/repo] [options]    Open CI/issue cloud sessions from GitHub in T3 Code
   cloud-acp fetch <url|session_id> [options]       Fetch and display a Claude Cloud transcript
   cloud-acp register <url|session_id> [options]    Register an existing Claude Cloud session
-  cloud-acp list [--cloud] [--all] [options]       List registered or live Claude Cloud sessions
+  cloud-acp list [--provider <name|all>] [--cloud] List registered or live cloud sessions
   cloud-acp sync [--discover] [options]            Discover and create/refresh T3 Code threads for cloud sessions
   cloud-acp t3-provider                            Print the configured T3 Code Claude Cloud provider ID`;
 
@@ -110,6 +108,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-t3",
   "no-skills",
   "codex",
+  "cursor",
+  "jules",
+  "copilot",
+  "devin",
   "cloud",
   "discover",
   "all",
@@ -147,10 +149,6 @@ function parseFlags(argv: string[]): { positionals: string[]; flags: ParsedFlags
     }
   }
   return { positionals, flags };
-}
-
-function isProviderName(value: string): value is ProviderName {
-  return Object.hasOwn(providers, value);
 }
 
 function stringFlag(flags: ParsedFlags, name: string): string | undefined {
@@ -511,53 +509,91 @@ async function runFetch(argv: string[]): Promise<void> {
 
 async function runList(argv: string[]): Promise<void> {
   const { flags } = parseFlags(argv);
-  const sessions = new Sessions(join(stateRoot(), "claude"));
+  const rawProvider = stringFlag(flags, "provider") || "claude";
   const cwdFlag = stringFlag(flags, "cwd");
   const cwdFilter = cwdFlag ? resolve(cwdFlag) : null;
 
+  let targets: ProviderName[];
+  if (rawProvider === "all") {
+    targets = [...PROVIDER_NAMES];
+  } else if (isProviderName(rawProvider)) {
+    targets = [rawProvider];
+  } else {
+    console.error(`Unknown provider '${rawProvider}'. Expected one of: ${PROVIDER_NAMES.join(", ")}, all`);
+    process.exitCode = 2;
+    return;
+  }
+
   if (flags.cloud) {
-    const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
-    const filterSlug = cwdFilter ? await readGitOriginSlug(cwdFilter).catch(() => null) : null;
-    const allCloud = await listCloudSessions({
-      claudeBin,
-      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
-      includeArchived: Boolean(flags.all),
-      includeBridge: Boolean(flags["include-bridge"]),
-    });
-    const items = filterSlug ? allCloud.filter((item) => item.repo === filterSlug) : allCloud;
+    const collected: RemoteSessionSummary[] = [];
+    for (const name of targets) {
+      const impl = getProvider(name);
+      if (!impl.listRemoteSessions) {
+        if (targets.length === 1) {
+          console.error(`${impl.title} does not expose a remote session list API/CLI.`);
+          process.exitCode = 1;
+          return;
+        }
+        continue;
+      }
+      if (targets.length > 1) {
+        const status = await impl.checkStatus(process.env);
+        if (!status.configured) continue;
+      }
+      const items = await impl.listRemoteSessions({
+        env: process.env,
+        cwd: cwdFilter,
+        includeArchived: Boolean(flags.all),
+        includeBridge: Boolean(flags["include-bridge"]),
+      });
+      collected.push(...items);
+    }
+
     if (flags.json) {
-      console.log(JSON.stringify({ sessions: items }, null, 2));
+      console.log(JSON.stringify({ sessions: collected }, null, 2));
       return;
     }
-    if (items.length === 0) {
-      console.log(flags.all ? "No Claude Cloud sessions found." : "No active Claude Cloud sessions found (pass --all to include archived).");
+    if (collected.length === 0) {
+      const label = targets.length === 1 ? getProvider(targets[0]).title : "configured providers";
+      console.log(flags.all ? `No ${label} sessions found.` : `No active ${label} sessions found (pass --all to include archived).`);
       return;
     }
-    for (const item of items) {
+    for (const item of collected) {
       const badge = item.requiresAction ? "requires_action" : item.status;
-      const meta = [item.repo || "no-repo", item.branch || null, item.model || null].filter(Boolean).join(", ");
-      console.log(`${item.remoteId}  [${badge}] ${item.title || "(untitled)"}  (${meta})  ${item.url}`);
+      const prefix = targets.length > 1 ? `[${item.provider}] ` : "";
+      const meta = [item.repo || "no-repo", item.branch || null, item.model || null, item.prUrl || null]
+        .filter(Boolean)
+        .join(", ");
+      console.log(`${prefix}${item.remoteId}  [${badge}] ${item.title || "(untitled)"}  (${meta})  ${item.url || ""}`.trimEnd());
     }
     return;
   }
 
-  const items = (await sessions.all()).filter(
-    (session) => session.remoteId && (!cwdFilter || (session.cwd && resolve(session.cwd) === cwdFilter)),
-  );
+  const allLocal: Array<SessionRecord & { provider: ProviderName }> = [];
+  for (const name of targets) {
+    const sessions = new Sessions(join(stateRoot(), name));
+    const items = (await sessions.all()).filter(
+      (session) => session.remoteId && (!cwdFilter || (session.cwd && resolve(session.cwd) === cwdFilter)),
+    );
+    for (const item of items) allLocal.push({ ...item, provider: name });
+  }
+  allLocal.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
 
   if (flags.json) {
-    console.log(JSON.stringify({ sessions: items }, null, 2));
+    console.log(JSON.stringify({ sessions: allLocal }, null, 2));
     return;
   }
-  if (items.length === 0) {
-    console.log("No registered Claude Cloud sessions. Pass --cloud to query your Claude Cloud account directly.");
+  if (allLocal.length === 0) {
+    const label = targets.length === 1 ? getProvider(targets[0]).title : "any provider";
+    console.log(`No registered ${label} sessions. Pass --cloud to query remote sessions directly.`);
     return;
   }
-  for (const session of items) {
+  for (const session of allLocal) {
+    const prefix = targets.length > 1 ? `[${session.provider}] ` : "";
     const status = session.status ? `[${session.status}] ` : "";
     const thread = session.t3ThreadId ? `t3:${session.t3ThreadId}` : "not-in-t3";
     const repo = session.repo || (session.cwd ? basename(session.cwd) : "unresolved");
-    console.log(`${session.remoteId}  ${status}${session.title || "(untitled)"}  (${repo}, ${thread})`);
+    console.log(`${prefix}${session.remoteId}  ${status}${session.title || "(untitled)"}  (${repo}, ${thread})`);
   }
 }
 
@@ -658,11 +694,38 @@ async function runDoctorCommand(argv: string[]): Promise<void> {
     for (const check of report.checks) {
       console.log(`  [${check.ok ? "ok" : "!!"}] ${check.name.padEnd(13)} ${check.detail}`);
     }
+    if (report.providers.length > 0) {
+      console.log("\nCloud providers:");
+      for (const p of report.providers) {
+        const badge = p.ready ? (p.configured ? "ok" : "..") : (p.configured ? "!!" : "--");
+        console.log(`  [${badge}] ${p.provider.padEnd(13)} ${p.detail}`);
+      }
+    }
     if (report.prunedEmptySessions > 0) {
       console.log(`\nCleaned up ${report.prunedEmptySessions} empty session probe file(s).`);
     }
   }
   if (!report.ok) process.exitCode = 1;
+}
+
+function parseSelectedProviders(flags: ParsedFlags): ProviderName[] | undefined {
+  const raw = stringFlag(flags, "providers");
+  const selected = new Set<ProviderName>();
+  if (raw) {
+    for (const part of raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+      if (!isProviderName(part)) {
+        throw new Error(`Unknown provider '${part}' in --providers. Valid: ${PROVIDER_NAMES.join(", ")}`);
+      }
+      selected.add(part);
+    }
+  }
+  for (const name of ["codex", "cursor", "jules", "copilot", "devin"] as const) {
+    if (flags[name]) {
+      if (selected.size === 0) selected.add("claude");
+      selected.add(name);
+    }
+  }
+  return selected.size > 0 ? [...selected] : undefined;
 }
 
 async function runSetup(argv: string[] = []): Promise<void> {
@@ -672,6 +735,7 @@ async function runSetup(argv: string[] = []): Promise<void> {
 
   if (flags.install) {
     const dryRun = Boolean(flags["dry-run"]);
+    const includeProviders = parseSelectedProviders(flags);
     const secret = await loadOrCreateRelaySecret(root);
     const service = flags["no-service"]
       ? { skipped: true as const }
@@ -686,7 +750,12 @@ async function runSetup(argv: string[] = []): Promise<void> {
         }));
     const t3 = flags["no-t3"]
       ? { skipped: true as const }
-      : await configureT3CodeProvider({ relayPort: port, includeCodex: Boolean(flags.codex), dryRun });
+      : await configureT3CodeProvider({
+          relayPort: port,
+          includeCodex: Boolean(flags.codex),
+          includeProviders,
+          dryRun,
+        });
     const skills = flags["no-skills"]
       ? { skipped: true as const }
       : await installBundledSkills({ force: Boolean(flags.force), dryRun });
@@ -713,7 +782,17 @@ async function runSetup(argv: string[] = []): Promise<void> {
     console.log(`  relay secret:   ${relaySecretPath(root)}`);
     console.log(`  relay service:  ${"skipped" in service ? "skipped" : (service.servicePath || service.reason || "unavailable")}`);
     console.log(`  HTTPS funnel:   ${summary.publicUrl || "not active (run `tailscale funnel --bg --https=10000 http://127.0.0.1:" + port + "` or `cloudflared tunnel --url http://127.0.0.1:" + port + "`)"}`);
-    console.log(`  T3 provider:    ${"skipped" in t3 ? "skipped" : (t3.providerId ? `${t3.providerId} (${t3.settingsPath})` : t3.reason)}`);
+    if ("skipped" in t3) {
+      console.log("  T3 providers:   skipped");
+    } else if (t3.registeredProviders && Object.keys(t3.registeredProviders).length > 0) {
+      const list = Object.entries(t3.registeredProviders).map(([name, id]) => `${name}=${id}`).join(", ");
+      console.log(`  T3 providers:   ${list} (${t3.settingsPath})`);
+      if (t3.skippedProviders?.length) {
+        console.log(`  skipped:        ${t3.skippedProviders.map((s) => `${s.provider} (${s.reason})`).join(", ")}`);
+      }
+    } else {
+      console.log(`  T3 providers:   ${t3.reason || "none registered"}`);
+    }
     console.log(`  agent skills:   ${!("installed" in skills) ? "skipped" : `${skills.installed.length} installed, ${skills.skipped.length} kept`}`);
     if (pruned > 0) console.log(`  pruned probes:  ${pruned}`);
 
@@ -724,14 +803,11 @@ async function runSetup(argv: string[] = []): Promise<void> {
     return;
   }
 
-  const claudeBin = process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
-  const codexBin = process.env.CLOUD_ACP_CODEX_BIN || "codex";
   const t3Bin = process.env.CLOUD_ACP_T3_BIN || "t3";
   const ghBin = process.env.CLOUD_ACP_GH_BIN || "gh";
 
-  const [claudeVer, codexVer, t3Ver, ghVer, t3Provider] = await Promise.all([
-    probeBinary(claudeBin),
-    probeBinary(codexBin),
+  const [providerStatuses, t3Ver, ghVer, t3Provider] = await Promise.all([
+    Promise.all(PROVIDER_NAMES.map((name) => getProvider(name).checkStatus(process.env))),
     probeBinary(t3Bin),
     probeBinary(ghBin),
     detectT3ClaudeCloudProvider(),
@@ -740,16 +816,18 @@ async function runSetup(argv: string[] = []): Promise<void> {
   const cliPath = fileURLToPath(import.meta.url);
   console.log(`cloud-acp ${version} setup check\n`);
   console.log(`  node:        ${process.version} (${process.execPath})`);
-  console.log(`  claude:      ${claudeVer.ok ? claudeVer.output : "missing — install Claude Code and run `claude auth login`"}`);
-  console.log(`  codex:       ${codexVer.ok ? codexVer.output : "not installed (optional, for Codex Cloud)"}`);
+  for (const status of providerStatuses) {
+    console.log(`  ${(status.provider + ":").padEnd(12)} ${status.detail}`);
+  }
   console.log(`  t3 CLI:      ${t3Ver.ok ? t3Ver.output : "not installed (optional, for `cloud-acp open/sync/watch-github`)"}`);
-  console.log(`  gh CLI:      ${ghVer.ok ? ghVer.output : "not installed (optional, for `cloud-acp watch-github`)"}`);
+  console.log(`  gh CLI:      ${ghVer.ok ? ghVer.output : "not installed (optional, for `cloud-acp watch-github` and Copilot)"}`);
   console.log(`  T3 provider: ${t3Provider || "not configured yet"}\n`);
-  console.log("Run `cloud-acp setup --install` to automatically configure the relay service, Tailscale Funnel, T3 Code provider, and agent skills.\n");
+  console.log("Run `cloud-acp setup --install` to configure the relay, Tailscale Funnel, T3 Code providers, and agent skills.");
+  console.log("Pass `--codex`, `--cursor`, `--jules`, `--copilot`, `--devin`, or `--providers <list>` to register extra providers.\n");
 
   console.log("T3 Code (Settings -> Providers -> Add provider -> Show more -> Local ACP command):");
   console.log(`  Executable: ${process.execPath}`);
-  console.log(`  Arguments:  ${cliPath}, claude`);
+  console.log(`  Arguments:  ${cliPath}, claude  (or codex, cursor, jules, copilot, devin)`);
   console.log("  Name:       Claude Cloud\n");
 
   console.log("Zed (~/.config/zed/settings.json):");
@@ -764,79 +842,17 @@ async function runSetup(argv: string[] = []): Promise<void> {
 }
 
 async function runProviderLogin(provider: ProviderName): Promise<void> {
-  const bin = provider === "codex"
-    ? process.env.CLOUD_ACP_CODEX_BIN || "codex"
-    : process.env.CLOUD_ACP_CLAUDE_BIN || "claude";
-  const args = provider === "codex" ? ["login"] : ["auth", "login"];
-
-  await new Promise<void>((resolveDone) => {
-    const child = spawn(bin, args, { stdio: "inherit", env: process.env });
-    child.on("error", (error: NodeJS.ErrnoException) => {
-      if (error?.code === "ENOENT") {
-        console.error(
-          provider === "codex"
-            ? `Could not find \`${bin}\`. Install the Codex CLI first, then run \`codex login\`.`
-            : `Could not find \`${bin}\`. Install Claude Code first, then run \`claude auth login\`.`,
-        );
-      } else {
-        console.error(errorMessage(error));
-      }
-      process.exitCode = 1;
-      resolveDone();
-    });
-    child.on("exit", (code, signal) => {
-      process.exitCode = code ?? (signal ? 1 : 0);
-      resolveDone();
-    });
-  });
-}
-
-function buildAuthMethods(
-  provider: ProviderName,
-  clientCapabilities: acp.ClientCapabilities | undefined,
-): acp.AuthMethod[] {
-  const meta = clientCapabilities?._meta as Record<string, unknown> | undefined;
-  const terminalAuth = Boolean(clientCapabilities?.auth?.terminal || meta?.["terminal-auth"]);
-  if (!terminalAuth) return [];
-
-  if (provider === "codex") {
-    return [
-      {
-        id: "codex-login",
-        name: "Sign in to Codex",
-        description: "Sign in to Codex in your terminal (`codex login`).",
-        type: "terminal",
-        args: ["--login"],
-        _meta: {
-          "terminal-auth": {
-            command: process.env.CLOUD_ACP_CODEX_BIN || "codex",
-            args: ["login"],
-            label: "Sign in to Codex",
-          },
-        },
-      },
-    ];
+  const impl = getProvider(provider);
+  if (!impl.runLogin) {
+    console.error(`${impl.title} authenticates via environment variable (no interactive terminal login). See docs/providers.md.`);
+    process.exitCode = 1;
+    return;
   }
-
-  return [
-    {
-      id: "claude-login",
-      name: "Sign in to Claude",
-      description: "Sign in to Claude Code in your terminal (`claude auth login`).",
-      type: "terminal",
-      args: ["--login"],
-      _meta: {
-        "terminal-auth": {
-          command: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
-          args: ["auth", "login"],
-          label: "Sign in to Claude",
-        },
-      },
-    },
-  ];
+  process.exitCode = await impl.runLogin(process.env);
 }
 
 async function serve(provider: ProviderName): Promise<void> {
+  const impl = getProvider(provider);
   const sessions = new Sessions(join(stateRoot(), provider));
   const active = new Map<string, AbortController>();
   let clientShowsForms = false;
@@ -857,36 +873,24 @@ async function serve(provider: ProviderName): Promise<void> {
       clientShowsForms = Boolean(params?.clientCapabilities?.elicitation?.form);
       return {
         protocolVersion: acp.PROTOCOL_VERSION,
-        agentInfo: { name: "cloud-acp", title: provider === "codex" ? "Codex Cloud" : "Claude Cloud", version },
+        agentInfo: { name: "cloud-acp", title: impl.title, version },
         agentCapabilities: {
           loadSession: true,
           sessionCapabilities: { list: {}, resume: {} },
         },
-        authMethods: buildAuthMethods(provider, params?.clientCapabilities),
+        authMethods: impl.buildAuthMethods(params?.clientCapabilities, process.env),
       };
     })
     .onRequest("session/new", async ({ params }) => {
       const session = await sessions.create(validateWorkspace(params));
       return {
         sessionId: session.sessionId,
-        ...(provider === "claude"
-          ? buildClaudeSessionConfig(session, process.env)
-          : buildCodexSessionConfig(session, process.env)),
+        ...impl.buildSessionConfig(session, process.env),
       };
     })
     .onRequest("session/list", async ({ params }) => {
       const cwd = params.cwd ? validateWorkspace({ cwd: params.cwd }) : undefined;
-      if (provider === "claude" && process.env.CLOUD_ACP_DISABLE_CLOUD_RPC !== "1") {
-        await discoverCloudSessions({
-          sessions,
-          claudeBin: process.env.CLOUD_ACP_CLAUDE_BIN || "claude",
-          claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
-          searchRoots: defaultWorkspaceRoots(),
-          cwdFilter: cwd,
-          includeArchived: false,
-          timeoutMs: 5_000,
-        }).catch(() => {});
-      }
+      await impl.discoverIntoSessions?.({ sessions, cwdFilter: cwd, env: process.env });
       return { sessions: await sessions.list(cwd) };
     })
     .onRequest("session/load", async ({ params, client }) => {
@@ -897,30 +901,24 @@ async function serve(provider: ProviderName): Promise<void> {
         sessionId: params.sessionId,
         update,
       });
-      await loaders[provider]({
+      await impl.loadSession({
         session,
         sessions,
         emitUpdate,
         env: process.env,
       });
-      return provider === "claude"
-        ? buildClaudeSessionConfig(session, process.env)
-        : buildCodexSessionConfig(session, process.env);
+      return impl.buildSessionConfig(session, process.env);
     })
     .onRequest("session/resume", async ({ params }) => {
       const cwd = validateWorkspace(params);
       const session = await getSession(params.sessionId);
       if (cwd !== session.cwd) throw acp.RequestError.invalidParams(undefined, "Session belongs to a different workspace");
-      return provider === "claude"
-        ? buildClaudeSessionConfig(session, process.env)
-        : buildCodexSessionConfig(session, process.env);
+      return impl.buildSessionConfig(session, process.env);
     })
     .onRequest("session/set_config_option", async ({ params }) => {
       const session = await getSession(params.sessionId);
       try {
-        const updated = provider === "claude"
-          ? applyClaudeConfigOption(session, params.configId, params.value, process.env)
-          : applyCodexConfigOption(session, params.configId, params.value, process.env);
+        const updated = impl.applyConfigOption(session, params.configId, params.value, process.env);
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
@@ -969,7 +967,7 @@ async function serve(provider: ProviderName): Promise<void> {
             { mode: "form", sessionId, message, requestedSchema },
             { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
           );
-        await providers[provider]({
+        await impl.run({
           cwd: sessionCwd,
           remoteId: session.remoteId,
           session,
@@ -980,6 +978,7 @@ async function serve(provider: ProviderName): Promise<void> {
           emitUpdate,
           requestPermission,
           requestForm: clientShowsForms ? requestForm : undefined,
+          getTranscript: (remoteId) => sessions.getTranscript(remoteId),
           saveTranscript: (remoteId, transcript) => sessions.saveTranscript(remoteId, transcript),
           updateSession: async (patch) => {
             Object.assign(session, patch, { updatedAt: new Date().toISOString() });
