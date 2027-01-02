@@ -62,12 +62,32 @@ export function codexModelOptions(
   return [DEFAULT_CODEX_MODEL, ...missing, ...reported];
 }
 
+function codexSessionModel(session: Partial<SessionRecord> | undefined, env: NodeJS.ProcessEnv): string {
+  return session?.launchModel || session?.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim() || DEFAULT_CODEX_MODEL.id;
+}
+
 /** Without a known model, every level that any model reports is offered. */
-function codexEffortOptions(modelId: string | undefined, available: CodexModel[]): CodexEffort[] {
+function codexEffortOptions(modelId: string, available: CodexModel[]): CodexEffort[] {
   const model = available.find((item) => item.id === modelId);
   const reported = model ? model.efforts : available.flatMap((item) => item.efforts);
   const unique = [...new Map(reported.map((effort) => [effort.value, effort])).values()];
   return [DEFAULT_CODEX_EFFORT, ...(unique.length > 0 ? unique : FALLBACK_CODEX_EFFORTS)];
+}
+
+function codexSessionEfforts(
+  session: Partial<SessionRecord> | undefined,
+  env: NodeJS.ProcessEnv,
+  available: CodexModel[],
+): { current: string; options: CodexEffort[] } {
+  const options = codexEffortOptions(codexSessionModel(session, env), available);
+  const configured = session?.selectedEffort || env.CLOUD_ACP_CODEX_EFFORT?.trim();
+  // Without a list there is nothing to check the level against, so it stays as configured.
+  if (available.length === 0 && configured && !options.some((effort) => effort.value === configured)) {
+    options.push({ value: configured, name: configured, description: "Effort configured for this session" });
+  }
+  const current = [session?.selectedEffort, env.CLOUD_ACP_CODEX_EFFORT?.trim()]
+    .find((value) => options.some((effort) => effort.value === value)) ?? DEFAULT_CODEX_EFFORT.value;
+  return { current, options };
 }
 
 export function codexEnvironmentOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
@@ -84,14 +104,11 @@ export function buildCodexSessionConfig(
   available: CodexModel[] = [],
 ): { configOptions: SessionConfigOption[] } {
   const models = codexModelOptions(env, available);
-  const defaultModel = env.CLOUD_ACP_CODEX_MODEL?.trim() || "default";
-  const currentModel = session?.selectedModel || defaultModel;
+  const currentModel = codexSessionModel(session, env);
   if (!models.some((model) => model.id === currentModel)) {
     models.push({ id: currentModel, name: currentModel, description: "Model selected for this session" });
   }
-  const efforts = codexEffortOptions(currentModel, available);
-  const currentEffort = [session?.selectedEffort, env.CLOUD_ACP_CODEX_EFFORT?.trim()]
-    .find((value) => efforts.some((effort) => effort.value === value)) ?? DEFAULT_CODEX_EFFORT.value;
+  const efforts = codexSessionEfforts(session, env, available);
 
   const configOptions: SessionConfigOption[] = [
     {
@@ -109,8 +126,8 @@ export function buildCodexSessionConfig(
       description: "Reasoning effort passed to Codex Cloud (--effort)",
       category: "thought_level",
       type: "select",
-      currentValue: currentEffort,
-      options: efforts,
+      currentValue: efforts.current,
+      options: efforts.options,
     },
   ];
 
@@ -144,19 +161,22 @@ export function applyCodexConfigOption(
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty model value");
     const clean = value.trim();
-    if (session.remoteId && clean !== (session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim() || "default")) {
+    const previous = codexSessionModel(session, env);
+    if (session.remoteId && clean !== previous) {
       throw new Error("Codex Cloud keeps the model a session started with. Start a new session to use another model.");
     }
     if (clean === "default") delete session.selectedModel;
     else session.selectedModel = clean;
-    const efforts = codexEffortOptions(session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim(), available);
-    if (!efforts.some((effort) => effort.value === session.selectedEffort)) delete session.selectedEffort;
+    const current = codexSessionModel(session, env);
+    if (current !== previous && !codexEffortOptions(current, available).some((effort) => effort.value === session.selectedEffort)) {
+      delete session.selectedEffort;
+    }
     return buildCodexSessionConfig(session, env, available);
   }
   if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
     const clean = typeof value === "string" ? value.trim() : "";
-    const efforts = codexEffortOptions(session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim(), available);
-    if (!efforts.some((effort) => effort.value === clean)) {
+    const { options } = codexSessionEfforts(session, env, available);
+    if (!options.some((effort) => effort.value === clean)) {
       throw new Error(`Unsupported Codex Cloud effort level: ${String(value)}`);
     }
     if (clean === "default") delete session.selectedEffort;
@@ -294,15 +314,16 @@ export async function runCodexTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): 
     }
   }
 
-  const launchModel = turn.session?.selectedModel || env.CLOUD_ACP_CODEX_MODEL || "";
-  const launchEffort = turn.session?.selectedEffort || env.CLOUD_ACP_CODEX_EFFORT || "";
+  const launchModel = codexSessionModel(turn.session, env);
+  const hasEffort = Boolean(turn.session?.selectedEffort || env.CLOUD_ACP_CODEX_EFFORT?.trim());
+  const launchEffort = hasEffort ? codexSessionEfforts(turn.session, env, await listCodexModels(env)).current : "default";
   const launchEnv = turn.session?.selectedEnvironment || env.CLOUD_ACP_CODEX_ENV || "";
   const envFlag = env.CLOUD_ACP_CODEX_ENV_FLAG || "--env";
 
   const args = ["exec", "--cloud", "--json"];
   // Codex rejects --model on resume, even when it names the model the session already uses.
-  if (!turn.remoteId && launchModel && launchModel !== "default") args.push("--model", launchModel);
-  if (launchEffort && launchEffort !== "default") args.push("--effort", launchEffort);
+  if (!turn.remoteId && launchModel !== "default") args.push("--model", launchModel);
+  if (launchEffort !== "default") args.push("--effort", launchEffort);
   if (turn.remoteId) {
     args.push("resume", "--", turn.remoteId, "-");
   } else {
@@ -339,6 +360,7 @@ export async function runCodexTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): 
             throw new Error("Codex Cloud returned an invalid thread ID");
           }
           threadId = event.thread_id;
+          if (!turn.remoteId) turn.session.launchModel = launchModel;
           await turn.remember(event.thread_id);
           sawThread = true;
           break;
@@ -380,7 +402,7 @@ export async function runCodexTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): 
               kind: "assistant",
               timestamp: now,
               text: item.text,
-              model: launchModel && launchModel !== "default" ? launchModel : null,
+              model: launchModel !== "default" ? launchModel : null,
             });
             break;
           }
@@ -469,7 +491,7 @@ export async function runCodexTurn(turn: ProviderTurn, env: NodeJS.ProcessEnv): 
       repo: turn.session.repo ?? previous?.repo ?? null,
       title: turn.session.title ?? previous?.title ?? turn.prompt.split(/\r?\n/)[0].trim().slice(0, 80),
       branch: turn.session.branch ?? previous?.branch ?? null,
-      model: launchModel && launchModel !== "default" ? launchModel : (previous?.model ?? null),
+      model: launchModel !== "default" ? launchModel : (previous?.model ?? null),
       vmSessionId: null,
       lastTimestamp: new Date().toISOString(),
       turnComplete: true,

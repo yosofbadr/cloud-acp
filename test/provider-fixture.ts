@@ -24,6 +24,11 @@ if (args[0] === "auth" && args[1] === "login") {
   console.log("fixture codex login ok");
 } else if (args[0] === "app-server") {
   if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "unsupported") process.exit(2);
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "hang") {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 60_000);
+  }
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_LOG) await appendFile(process.env.CLOUD_ACP_FIXTURE_CODEX_LOG, `${process.pid}\n`, "utf8");
   const efforts = (...levels: string[]) => levels.map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
   const pages: Record<string, unknown> = {
     first: {
@@ -40,7 +45,10 @@ if (args[0] === "auth" && args[1] === "login") {
   };
   for await (const line of createInterface({ input: process.stdin })) {
     const message = JSON.parse(line);
-    if (message.method === "initialize") {
+    if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "hang") continue;
+    if (message.method === "model/list" && process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "error") {
+      console.log(JSON.stringify({ id: message.id, error: { code: -32601, message: "Method not found" } }));
+    } else if (message.method === "initialize") {
       console.log(JSON.stringify({ method: "configWarning", params: {} }));
       console.log(JSON.stringify({ id: message.id, result: {} }));
     } else if (message.method === "model/list") {
