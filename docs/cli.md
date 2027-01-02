@@ -59,8 +59,9 @@ cloud-acp t3-provider
 | `CLOUD_ACP_DISABLE_SESSION_NAME` | `0` | Set to `1` to skip passing `-n <title>` when starting new Claude Cloud sessions |
 | `CLOUD_ACP_DISABLE_CLOUD_RPC` | `0` | Set to `1` to bypass `claude`'s built-in `stream-json` cloud control requests and use `--teleport` only |
 | `CLOUD_ACP_RPC_TIMEOUT_MS` | `35000` | Timeout (ms) for each Claude Cloud control RPC request |
-| `CLOUD_ACP_CODEX_MODEL` / `CLOUD_ACP_CODEX_MODELS` | `default` | Optional default or comma-separated `id=Label` models for Codex Cloud (`--model`) |
-| `CLOUD_ACP_CODEX_EFFORT` | `default` | Optional reasoning effort for Codex Cloud (`low`, `medium`, `high`, `xhigh`) |
+| `CLOUD_ACP_CODEX_MODEL` | `default` | Model preselected for new Codex Cloud sessions (`--model`) |
+| `CLOUD_ACP_CODEX_MODELS` | models the Codex CLI reports | Comma-separated `id=Label` models that replace the reported ones |
+| `CLOUD_ACP_CODEX_EFFORT` | `default` | Optional reasoning effort for Codex Cloud (a level the model supports, for example `high`) |
 | `CLOUD_ACP_CODEX_ENV` / `CLOUD_ACP_CODEX_ENVS` | unset | Saved Codex Cloud environment ID or comma-separated `id=Label` list (`--env`) |
 | `CLOUD_ACP_CODEX_ENV_FLAG` | `--env` | Override the Codex CLI environment flag (set `--cloud-env` for older Codex builds) |
 | `CLOUD_ACP_POLL_MS` | `20000` | Base transcript poll interval (ms) when hooks are inactive (backs off gently during quiet stretches with jitter) |

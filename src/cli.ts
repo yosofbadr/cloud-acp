@@ -885,7 +885,7 @@ async function serve(provider: ProviderName): Promise<void> {
       const session = await sessions.create(validateWorkspace(params));
       return {
         sessionId: session.sessionId,
-        ...impl.buildSessionConfig(session, process.env),
+        ...(await impl.buildSessionConfig(session, process.env)),
       };
     })
     .onRequest("session/list", async ({ params }) => {
@@ -918,7 +918,7 @@ async function serve(provider: ProviderName): Promise<void> {
     .onRequest("session/set_config_option", async ({ params }) => {
       const session = await getSession(params.sessionId);
       try {
-        const updated = impl.applyConfigOption(session, params.configId, params.value, process.env);
+        const updated = await impl.applyConfigOption(session, params.configId, params.value, process.env);
         await sessions.save(session);
         return { configOptions: updated.configOptions };
       } catch (error) {
