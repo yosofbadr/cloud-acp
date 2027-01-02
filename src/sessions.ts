@@ -23,6 +23,9 @@ export interface SessionRecord {
   prNumber?: number | null;
   selectedModel?: string;
   selectedEffort?: string;
+  /** What the cloud session last ran with, so a later pick is sent to it once. */
+  appliedModel?: string;
+  appliedEffort?: string;
   selectedEnvironment?: string;
   providerOptions?: Record<string, string>;
   syncedEventCount?: number;

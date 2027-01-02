@@ -147,6 +147,38 @@ test("Claude starts in a PTY and queues a follow-up on the same session", {
   await client.close();
 });
 
+test("model and effort picks reach a running Claude session once, and Ultracode covers the first turn too", {
+  timeout: 20_000,
+  skip: !hasPtyLaunch,
+}, async (t) => {
+  const cwd = await workspace(t);
+  const cloud = await askingSession(cwd, "Done.", []);
+  const launchArgs = join(cwd, "args");
+  const claude = join(cwd, "claude");
+  await writeFile(claude, `#!/bin/sh\n[ "$1" = "--cloud" ] && printf '%s\\n' "$@" > '${launchArgs}'\nexec '${fixture}' "$@"\n`, { mode: 0o755 });
+  const client = await connect(t, "claude", await githubCheckout(t), {
+    ...cloud.env,
+    CLOUD_ACP_CLAUDE_BIN: claude,
+    CLOUD_ACP_FIXTURE_ECHO_CLAUDE_ARGS: "1",
+  });
+  const { sessionId } = await client.newSession();
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "ultracode" });
+  await client.prompt(sessionId, "Audit the app");
+  await client.prompt(sessionId, "Fix them");
+  await client.prompt(sessionId, "Check again");
+  await client.agent.request("session/set_config_option", { sessionId, configId: "thought_level", value: "high" });
+  await client.agent.request("session/set_config_option", { sessionId, configId: "model", value: "sonnet" });
+  await client.prompt(sessionId, "Now tidy up");
+
+  const launched = await readFile(launchArgs, "utf8");
+  assert.match(launched, /^--cloud\nTask:\nAudit the app\n\nultracode\n\n/);
+  assert.match(launched, /\n--effort\nxhigh\n/);
+  assert.deepEqual(await cloud.sent(), [
+    "/effort ultracode", "Fix them", "Check again", "/model sonnet", "/effort high", "Now tidy up",
+  ]);
+  await client.close();
+});
+
 async function githubCheckout(t: TestContext): Promise<string> {
   const root = await workspace(t);
   const origin = join(root, "origin.git");

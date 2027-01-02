@@ -28,7 +28,7 @@ Pass `--codex`, `--cursor`, `--jules`, `--copilot`, `--devin`, or `--providers c
 1. Generates a `0600` Bearer secret at `~/.cloud-acp/relay-secret`.
 2. Installs and starts the background local hook relay (`launchd` on macOS, `systemd --user` on Linux) on `127.0.0.1:47891`.
 3. Configures Tailscale Funnel on port `10000` automatically when Funnel is available on your tailnet.
-4. Registers **Claude Cloud** in `~/.t3/userdata/settings.json` with Anthropic models (`opus`, `sonnet`, `haiku`), effort levels (`low`–`max`), Claude's orange accent badge (`#d97757`), `CLOUD_ACP_AUTO_BRANCH=1`, and installs the bundled `claude-cloud` skill.
+4. Registers **Claude Cloud** in `~/.t3/userdata/settings.json` with Anthropic models (`opus`, `sonnet`, `haiku`), effort levels (`low`–`max`, `ultracode`), Claude's orange accent badge (`#d97757`), `CLOUD_ACP_AUTO_BRANCH=1`, and installs the bundled `claude-cloud` skill.
 
 ### Exposing the local relay without Tailscale
 

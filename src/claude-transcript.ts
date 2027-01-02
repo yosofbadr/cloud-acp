@@ -11,6 +11,7 @@ import {
   type ClaudeCloudRpcClient,
 } from "./claude-cloud-client.js";
 import { renderQuestionBlocks } from "./questions.js";
+import { stripVTControlCharacters } from "node:util";
 import { relayGetCloudSessionTranscript } from "./relay.js";
 
 export const claudeSessionIdPattern = /^(?:session|cse)_[A-Za-z0-9]+$/;
@@ -18,6 +19,8 @@ const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--
 const claudeSessionIdsGlobal = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+)((?:session|cse)_[A-Za-z0-9]+)\b/g;
 const teleportRepoPattern = /from a checkout of ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i;
 const localCommandPattern = /^\s*(?:<local-command-caveat>|<local-command-stdout>|<command-name>\/(?:cost|usage)<\/command-name>|<task-notification>)/;
+const localCommandOutputPattern = /^\s*<local-command-std(?:out|err)>([\s\S]*?)<\/local-command-std(?:out|err)>/;
+const commandRecordPattern = /^\s*(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>(\/[^<\s]+)<\/command-name>/;
 const teleportContinuePrefix = "This session is being continued from another machine.";
 const compactSummaryPrefix = "This session is being continued from a previous conversation that ran out of context.";
 const orphanedShellNotice = "Background shell command didn't finish before the previous session ended";
@@ -489,7 +492,7 @@ function isLocalTeleportNoise(text: string): boolean {
   return false;
 }
 
-export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTranscript {
+export function parseClaudeTranscriptRecords(records: unknown[], { teleported = false } = {}): ParsedClaudeTranscript {
   const events: TranscriptEvent[] = [];
   let branch: string | null = null;
   let model: string | null = null;
@@ -499,6 +502,29 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
   let lastTimestamp: string | null = null;
   let turnComplete = false;
   let hasStopMarker = false;
+  let localCommand = "";
+  /** A command such as /context or /compact answers in the record itself, without a reply from the model. */
+  const addLocalCommand = (content: string, record: Record<string, unknown>, lineIndex: number): boolean => {
+    const output = content.match(localCommandOutputPattern)?.[1];
+    if (output === undefined) {
+      localCommand = content.match(commandRecordPattern)?.[1] ?? content.trim();
+      return false;
+    }
+    // Reading a session through --teleport runs /cost in the copy.
+    if (!output.trim() || (teleported && localCommand.startsWith("/cost"))) return true;
+    const timestamp = typeof record.timestamp === "string" ? record.timestamp : null;
+    if (timestamp) lastTimestamp = timestamp;
+    turnComplete = true;
+    hasStopMarker = false;
+    events.push({
+      key: `${typeof record.uuid === "string" ? record.uuid : `line-${lineIndex}`}:0:assistant`,
+      kind: "assistant",
+      timestamp,
+      text: stripVTControlCharacters(output).trim(),
+      model: null,
+    });
+    return true;
+  };
 
   for (let lineIndex = 0; lineIndex < records.length; lineIndex += 1) {
     const record = records[lineIndex];
@@ -522,6 +548,8 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
       if (typeof record.subtype === "string" && STOP_SYSTEM_SUBTYPES.has(record.subtype) && events.length > 0) {
         turnComplete = true;
         hasStopMarker = true;
+      } else if (record.subtype === "local_command" && typeof record.content === "string") {
+        addLocalCommand(record.content, record, lineIndex);
       }
       continue;
     }
@@ -534,10 +562,13 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
     if (record.type === "user") {
       const content = message?.content;
       if (typeof content === "string") {
+        if (addLocalCommand(content, record, lineIndex)) continue;
+        const command = content.match(commandRecordPattern)?.[1];
         if (isLocalTeleportNoise(content)) continue;
         if (timestamp) lastTimestamp = timestamp;
         turnComplete = false;
         hasStopMarker = false;
+        if (command) continue;
         events.push({
           key: `${recordId}:0:user`,
           kind: "user",
@@ -679,7 +710,7 @@ export function parseClaudeTranscript(jsonlText: string): ParsedClaudeTranscript
       continue;
     }
   }
-  return parseClaudeTranscriptRecords(records);
+  return parseClaudeTranscriptRecords(records, { teleported: true });
 }
 
 export async function resolveRepoForSession(

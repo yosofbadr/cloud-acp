@@ -16,12 +16,14 @@ import {
   formatCompactCloudPrompt,
   materializeTranscriptImages,
   parseClaudeTranscript,
+  parseClaudeTranscriptRecords,
   parseRepoSlug,
   resolveRepoForSession,
   type AssistantTranscriptEvent,
   type ClaudeTranscript,
   type ToolCallTranscriptEvent,
   type ToolResultTranscriptEvent,
+  type TranscriptEvent,
 } from "../dist/claude-transcript.js";
 import { syncGithubCloudSessions } from "../dist/github-watch.js";
 import { Sessions, sessionIdForRemote } from "../dist/sessions.js";
@@ -97,6 +99,30 @@ test("parseClaudeTranscript extracts conversation events, turnComplete, and drop
 
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test("slash commands answered by Claude Code itself show their output", () => {
+  const command = (content: string) => ({ type: "user", uuid: content, message: { role: "user", content } });
+  const local = (content: string) => ({ type: "system", subtype: "local_command", uuid: content, content });
+  const records = [
+    command("<command-name>/context</command-name>\n            <command-message>context</command-message>\n            <command-args></command-args>"),
+    local("<local-command-stdout>\x1b[1m## Context Usage\x1b[22m</local-command-stdout>"),
+    local("/effort ultracode"),
+    local("<local-command-stdout>Ultracode on (this session only)</local-command-stdout>"),
+    command("/compact"),
+    command("<local-command-stdout>Compacted </local-command-stdout>"),
+    local("/cost"),
+    local("<local-command-stdout>Total cost: $1</local-command-stdout>"),
+  ];
+  const shown = ["## Context Usage", "Ultracode on (this session only)", "Compacted", "Total cost: $1"];
+  const texts = (events: TranscriptEvent[]) => events.flatMap((event) => event.kind === "assistant" ? [event.text] : []);
+  const { events, turnComplete } = parseClaudeTranscriptRecords(records);
+  assert.deepEqual([texts(events), turnComplete], [shown, true]);
+  // A teleported copy ends with the /cost that reading it ran.
+  assert.deepEqual(texts(parseClaudeTranscript(records.map((record) => JSON.stringify(record)).join("\n")).events), shown.slice(0, 3));
+
+  const waiting = parseClaudeTranscriptRecords([command("<command-message>review</command-message>\n<command-name>/review</command-name>")]);
+  assert.deepEqual([waiting.events, waiting.turnComplete], [[], false]);
+});
 
 test("materializeTranscriptImages extracts Read/MCP images locally and strips raw base64 from transcript JSON", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cloud-acp-media-test-"));
