@@ -9,6 +9,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
+import { shareImages } from "../dist/claude-images.js";
 import { readableTerminalText, resolveTrustFolders, saveWorkspaceTrust, showsTrustPrompt } from "../dist/workspace-trust.js";
 
 const hasPtyLaunch = process.platform === "darwin" || process.platform === "linux";
@@ -164,6 +165,37 @@ async function githubCheckout(t: TestContext): Promise<string> {
   await git("-C", repo, "push", "-q", "origin", "main");
   return repo;
 }
+
+test("images in a prompt reach the cloud session encrypted and are removed afterwards", { timeout: 20_000 }, async (t) => {
+  const repo = await githubCheckout(t);
+  const git = async (...args: string[]) => (await execFile("git", ["-C", repo, ...args])).stdout;
+  const pixels = Buffer.from("not really a PNG \0\r\n\xff", "latin1");
+  const image = { data: pixels.toString("base64"), mimeType: "image/png" };
+  await writeFile(join(repo, "staged.txt"), "mine\n", "utf8");
+  await git("add", "staged.txt");
+
+  const shared = await shareImages(repo, [image, image]);
+  assert.equal(await git("status", "--porcelain"), "A  staged.txt\n");
+  const [ref] = (await git("ls-remote", "origin", "refs/cloud-acp/*")).match(/refs\/\S+/) ?? [];
+  assert.ok(ref);
+  await git("fetch", "-q", "origin", ref);
+  assert.doesNotMatch(await git("show", "FETCH_HEAD:0"), /not really/);
+  await execFile("sh", ["-c", shared.note.match(/`([^`]+)`/)![1]], { cwd: repo });
+  const paths = shared.note.match(/then open (\S+), (\S+) with/)!.slice(1);
+  t.after(() => Promise.all(paths.map((path) => rm(path, { force: true }))));
+  for (const path of paths) assert.deepEqual(await readFile(path), pixels);
+  await shared.remove();
+  assert.equal(await git("ls-remote", "origin", "refs/cloud-acp/*"), "");
+
+  const cloud = await askingSession(await workspace(t), "Done.", []);
+  const client = await connect(t, "claude", repo, cloud.env);
+  const { sessionId } = await client.newSession();
+  await client.prompt(sessionId, "watch session_Test123");
+  await client.agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "What is this?" }, { type: "image", ...image }] });
+  assert.match((await cloud.sent())[0], /^What is this\?\n\n\(The user attached an image\. Before you answer, run `git fetch /);
+  assert.equal(await git("ls-remote", "origin", "refs/cloud-acp/*"), "");
+  await client.close();
+});
 
 test("Claude launch retries when the create call times out", {
   timeout: 20_000,

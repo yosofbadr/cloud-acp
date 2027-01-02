@@ -10,6 +10,7 @@ import type {
   CreateElicitationResponse,
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
+import { shareImages } from "../claude-images.js";
 import {
   createPersistentClaudeRpc,
   getCloudSessionTranscript,
@@ -1443,6 +1444,7 @@ export const claudeProvider: CloudProvider = {
   title: "Claude Cloud",
   description: "Claude Code Cloud sessions (claude.ai/code) via official `claude` CLI",
   accentColor: CLAUDE_ACCENT_COLOR,
+  shareImages,
   run: runClaudeTurn,
   loadSession: loadClaudeSession,
   buildSessionConfig: buildClaudeSessionConfig,

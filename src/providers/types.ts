@@ -8,6 +8,7 @@ import type {
   SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import type { ClaudeTranscript, EmitSessionUpdate } from "../claude-transcript.js";
+import type { PromptImage, SharedImages } from "../claude-images.js";
 import type { SessionRecord, Sessions } from "../sessions.js";
 
 export type ProviderName = "claude" | "codex" | "cursor" | "jules" | "copilot" | "devin";
@@ -97,6 +98,8 @@ export interface CloudProvider {
   readonly title: string;
   readonly description: string;
   readonly accentColor?: string;
+  /** Hands the images of a prompt to the cloud. Without it only text prompts are accepted. */
+  shareImages?(cwd: string, images: PromptImage[], signal: AbortSignal): Promise<SharedImages>;
   run(turn: ProviderTurn, env: NodeJS.ProcessEnv): Promise<void>;
   loadSession(ctx: SessionLoaderContext): Promise<void>;
   buildSessionConfig(

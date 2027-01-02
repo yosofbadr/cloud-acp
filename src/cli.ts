@@ -877,6 +877,7 @@ async function serve(provider: ProviderName): Promise<void> {
         agentCapabilities: {
           loadSession: true,
           sessionCapabilities: { list: {}, resume: {} },
+          ...(impl.shareImages ? { promptCapabilities: { image: true } } : {}),
         },
         authMethods: impl.buildAuthMethods(params?.clientCapabilities, process.env),
       };
@@ -930,15 +931,16 @@ async function serve(provider: ProviderName): Promise<void> {
       if (active.has(sessionId)) {
         throw acp.RequestError.invalidParams(undefined, "This session already has a prompt in progress");
       }
-      if (prompt.some((block) => block.type !== "text")) {
-        throw acp.RequestError.invalidParams(undefined, "Cloud ACP accepts text prompts only");
+      const images = prompt.filter((block): block is Extract<acp.ContentBlock, { type: "image" }> => block.type === "image");
+      if (prompt.some((block) => block.type !== "text" && !(block.type === "image" && impl.shareImages))) {
+        throw acp.RequestError.invalidParams(undefined, `Cloud ACP accepts ${impl.shareImages ? "text and image" : "text"} prompts only`);
       }
       const rawText = prompt
         .filter((block): block is Extract<acp.ContentBlock, { type: "text" }> => block.type === "text")
         .map((block) => block.text)
         .join("\n");
       const text = unwrapClientPrompt(rawText);
-      if (!text.trim()) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
+      if (!text.trim() && images.length === 0) throw acp.RequestError.invalidParams(undefined, "Expected a non-empty prompt");
 
       const controller = new AbortController();
       active.set(sessionId, controller);
@@ -967,13 +969,14 @@ async function serve(provider: ProviderName): Promise<void> {
             { mode: "form", sessionId, message, requestedSchema },
             { cancellationSignal: controller.signal, stopWaitingOnCancel: true },
           );
+        const shared = images.length > 0 ? await impl.shareImages!(sessionCwd, images, controller.signal) : undefined;
         await impl.run({
           cwd: sessionCwd,
           remoteId: session.remoteId,
           session,
           mediaDir: sessions.mediaDirectory,
           signal: controller.signal,
-          prompt: text,
+          prompt: shared ? `${text.trim() || "See the attached image."}\n\n${shared.note}` : text,
           emit,
           emitUpdate,
           requestPermission,
@@ -995,6 +998,8 @@ async function serve(provider: ProviderName): Promise<void> {
             await sessions.save(session);
           },
         }, process.env);
+        // Without waiting for the reply, the session may not have read them yet.
+        if (process.env.CLOUD_ACP_WAIT_REPLY !== "0") await shared?.remove();
         session.updatedAt = new Date().toISOString();
         await sessions.save(session);
         return { stopReason: "end_turn" as const };
