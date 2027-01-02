@@ -4,6 +4,7 @@ import {
   type ClaudeTranscript,
   type TranscriptEvent,
 } from "../claude-transcript.js";
+import { listCodexModels, type CodexEffort, type CodexModel } from "../codex-models.js";
 import type { SessionRecord } from "../sessions.js";
 import type {
   CloudProvider,
@@ -25,35 +26,48 @@ import {
 
 export const CODEX_ACCENT_COLOR = "#10a37f";
 
-const DEFAULT_CODEX_MODELS: NamedOption[] = [
-  { id: "default", name: "Default (Codex Cloud)", description: "Use the default model configured in Codex Cloud" },
-  { id: "gpt-5.4", name: "GPT-5.4", description: "Flagship OpenAI model for complex coding tasks" },
-  { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", description: "Specialized Codex model for software engineering" },
-  { id: "o4-mini", name: "o4-mini", description: "Fast reasoning model for quick tasks" },
-];
+const DEFAULT_CODEX_MODEL: NamedOption = {
+  id: "default",
+  name: "Default (Codex Cloud)",
+  description: "Use the default model configured in Codex Cloud",
+};
 
-const CODEX_EFFORT_LEVELS = [
-  { value: "default", name: "Default", description: "Use Codex Cloud's default reasoning effort" },
+const DEFAULT_CODEX_EFFORT: CodexEffort = {
+  value: "default",
+  name: "Default",
+  description: "Use Codex Cloud's default reasoning effort",
+};
+
+/** Used only when Codex does not report the levels itself. */
+const FALLBACK_CODEX_EFFORTS: CodexEffort[] = [
   { value: "low", name: "Low", description: "Fastest responses with light reasoning" },
   { value: "medium", name: "Medium", description: "Balanced reasoning effort" },
   { value: "high", name: "High", description: "Deep reasoning for complex tasks" },
   { value: "xhigh", name: "Extra High", description: "Extended deep reasoning for difficult tasks" },
 ];
-const VALID_CODEX_EFFORTS = new Set(CODEX_EFFORT_LEVELS.map((level) => level.value));
 
-export function codexModelOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
+/** `CLOUD_ACP_CODEX_MODELS` replaces the models Codex reports; `CLOUD_ACP_CODEX_MODEL` only adds to them. */
+export function codexModelOptions(
+  env: NodeJS.ProcessEnv = process.env,
+  available: CodexModel[] = [],
+): NamedOption[] {
   const custom = parseNamedEnvOptions(
     env.CLOUD_ACP_CODEX_MODELS,
     env.CLOUD_ACP_CODEX_MODEL,
     "Configured model for Codex Cloud",
-  );
-  if (custom.length > 0) {
-    return [
-      { id: "default", name: "Default (Codex Cloud)", description: "Use the default model configured in Codex Cloud" },
-      ...custom.filter((item) => item.id !== "default"),
-    ];
-  }
-  return DEFAULT_CODEX_MODELS;
+  ).filter((item) => item.id !== DEFAULT_CODEX_MODEL.id);
+  if (env.CLOUD_ACP_CODEX_MODELS?.trim()) return [DEFAULT_CODEX_MODEL, ...custom];
+  const reported = available.map(({ id, name, description }) => ({ id, name, description }));
+  const missing = custom.filter((item) => !reported.some((model) => model.id === item.id));
+  return [DEFAULT_CODEX_MODEL, ...missing, ...reported];
+}
+
+/** Without a known model, every level that any model reports is offered. */
+function codexEffortOptions(modelId: string | undefined, available: CodexModel[]): CodexEffort[] {
+  const model = available.find((item) => item.id === modelId);
+  const reported = model ? model.efforts : available.flatMap((item) => item.efforts);
+  const unique = [...new Map(reported.map((effort) => [effort.value, effort])).values()];
+  return [DEFAULT_CODEX_EFFORT, ...(unique.length > 0 ? unique : FALLBACK_CODEX_EFFORTS)];
 }
 
 export function codexEnvironmentOptions(env: NodeJS.ProcessEnv = process.env): NamedOption[] {
@@ -67,16 +81,17 @@ export function codexEnvironmentOptions(env: NodeJS.ProcessEnv = process.env): N
 export function buildCodexSessionConfig(
   session: Partial<SessionRecord> | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  available: CodexModel[] = [],
 ): { configOptions: SessionConfigOption[] } {
-  const models = codexModelOptions(env);
+  const models = codexModelOptions(env, available);
   const defaultModel = env.CLOUD_ACP_CODEX_MODEL?.trim() || "default";
   const currentModel = session?.selectedModel || defaultModel;
-  const defaultEffort = VALID_CODEX_EFFORTS.has(env.CLOUD_ACP_CODEX_EFFORT || "")
-    ? env.CLOUD_ACP_CODEX_EFFORT!
-    : "default";
-  const currentEffort = VALID_CODEX_EFFORTS.has(session?.selectedEffort || "")
-    ? session!.selectedEffort!
-    : defaultEffort;
+  if (!models.some((model) => model.id === currentModel)) {
+    models.push({ id: currentModel, name: currentModel, description: "Model selected for this session" });
+  }
+  const efforts = codexEffortOptions(currentModel, available);
+  const currentEffort = [session?.selectedEffort, env.CLOUD_ACP_CODEX_EFFORT?.trim()]
+    .find((value) => efforts.some((effort) => effort.value === value)) ?? DEFAULT_CODEX_EFFORT.value;
 
   const configOptions: SessionConfigOption[] = [
     {
@@ -95,7 +110,7 @@ export function buildCodexSessionConfig(
       category: "thought_level",
       type: "select",
       currentValue: currentEffort,
-      options: CODEX_EFFORT_LEVELS,
+      options: efforts,
     },
   ];
 
@@ -124,29 +139,33 @@ export function applyCodexConfigOption(
   configId: string,
   value: unknown,
   env: NodeJS.ProcessEnv = process.env,
+  available: CodexModel[] = [],
 ): { configOptions: SessionConfigOption[] } {
   if (configId === "model") {
     if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty model value");
     const clean = value.trim();
     if (clean === "default") delete session.selectedModel;
     else session.selectedModel = clean;
-    return buildCodexSessionConfig(session, env);
+    const efforts = codexEffortOptions(session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim(), available);
+    if (!efforts.some((effort) => effort.value === session.selectedEffort)) delete session.selectedEffort;
+    return buildCodexSessionConfig(session, env, available);
   }
   if (configId === "thought_level" || configId === "effort" || configId === "thinking") {
-    if (typeof value !== "string" || !VALID_CODEX_EFFORTS.has(value.trim())) {
+    const clean = typeof value === "string" ? value.trim() : "";
+    const efforts = codexEffortOptions(session.selectedModel || env.CLOUD_ACP_CODEX_MODEL?.trim(), available);
+    if (!efforts.some((effort) => effort.value === clean)) {
       throw new Error(`Unsupported Codex Cloud effort level: ${String(value)}`);
     }
-    const clean = value.trim();
     if (clean === "default") delete session.selectedEffort;
     else session.selectedEffort = clean;
-    return buildCodexSessionConfig(session, env);
+    return buildCodexSessionConfig(session, env, available);
   }
   if (configId === "environment") {
     if (typeof value !== "string" || !value.trim()) throw new Error("Expected a non-empty environment value");
     const clean = value.trim();
     if (clean === "default") delete session.selectedEnvironment;
     else session.selectedEnvironment = clean;
-    return buildCodexSessionConfig(session, env);
+    return buildCodexSessionConfig(session, env, available);
   }
   throw new Error(`Unknown Codex Cloud config option: ${configId}`);
 }
@@ -508,8 +527,12 @@ export const codexProvider: CloudProvider = {
   accentColor: CODEX_ACCENT_COLOR,
   run: runCodexTurn,
   loadSession: loadCodexSession,
-  buildSessionConfig: buildCodexSessionConfig,
-  applyConfigOption: applyCodexConfigOption,
+  async buildSessionConfig(session, env = process.env) {
+    return buildCodexSessionConfig(session, env, await listCodexModels(env));
+  },
+  async applyConfigOption(session, configId, value, env = process.env) {
+    return applyCodexConfigOption(session, configId, value, env, await listCodexModels(env));
+  },
   buildAuthMethods: buildCodexAuthMethods,
   async runLogin(env: NodeJS.ProcessEnv = process.env): Promise<number> {
     const bin = env.CLOUD_ACP_CODEX_BIN || "codex";

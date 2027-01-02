@@ -9,7 +9,7 @@ See [providers guide](providers.md) for the full 6-provider capability matrix, a
 | Capability | Claude Cloud | Codex Cloud |
 | --- | --- | --- |
 | Start new session from ACP client | Yes (`claude --cloud -n <title>` in PTY) | Yes (`codex exec --cloud --json`) |
-| Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, optional `--environment`) | Selectable models (`default`, `gpt-5.4`, `gpt-5.3-codex`, `o4-mini`, or `CLOUD_ACP_CODEX_MODELS`), `low`–`xhigh` effort, optional `--env` |
+| Model, effort & environment picker in ACP | Yes (`opus`, `sonnet`, `haiku`, `low`–`max`, optional `--environment`) | Models and effort levels the Codex CLI reports (or `CLOUD_ACP_CODEX_MODELS`), optional `--env` |
 | Stream tool calls & replies | `<1s` via hook relay, `~0.6s` via cloud RPC, with `--teleport` fallback | Streaming JSON events (`reasoning`, `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `agent_message`) |
 | Native Allow/Deny approval cards | Yes via `PermissionRequest` hook -> ACP `session/request_permission` (plus `requires_action` alerts without hooks) | CLI exits on approval required |
 | Inline screenshots & images | Decoded from `tool_result` blocks to `~/.cloud-acp/claude/media/` | N/A |

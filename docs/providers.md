@@ -34,9 +34,12 @@ Requires the official OpenAI Codex CLI (`codex login`) with `codex exec --cloud`
 cloud-acp setup --install --codex
 ```
 
+The model picker shows the models your signed-in Codex CLI offers, each with its own effort levels (read through `codex app-server`, `model/list`). New models appear without a `cloud-acp` update. If the CLI cannot list them, only `default` is shown.
+
 Optional environment variables:
-- `CLOUD_ACP_CODEX_MODEL` / `CLOUD_ACP_CODEX_MODELS` (`id=Label,...`): default or custom models exposed in the ACP picker (`default` keeps your Codex Cloud account default).
-- `CLOUD_ACP_CODEX_EFFORT`: default reasoning effort (`low`, `medium`, `high`, `xhigh`).
+- `CLOUD_ACP_CODEX_MODEL`: model preselected for new sessions (`default` keeps your Codex Cloud account default).
+- `CLOUD_ACP_CODEX_MODELS` (`id=Label,...`): replaces the models in the picker with your own list.
+- `CLOUD_ACP_CODEX_EFFORT`: default reasoning effort, one of the levels the picker shows for the model.
 - `CLOUD_ACP_CODEX_ENV` / `CLOUD_ACP_CODEX_ENVS`: saved Codex Cloud environment IDs passed via `--env`.
 - `CLOUD_ACP_CODEX_BIN`: custom `codex` binary path.
 

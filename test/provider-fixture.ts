@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { appendFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 const codexId = "87f80609-ce9a-4a47-8fb4-d433f525b130";
 const claudeId = "session_Test123";
@@ -21,6 +22,31 @@ if (args[0] === "auth" && args[1] === "login") {
   console.log("fixture claude auth login ok");
 } else if (args[0] === "login" && args.length === 1) {
   console.log("fixture codex login ok");
+} else if (args[0] === "app-server") {
+  if (process.env.CLOUD_ACP_FIXTURE_CODEX_MODELS === "unsupported") process.exit(2);
+  const efforts = (...levels: string[]) => levels.map((reasoningEffort) => ({ reasoningEffort, description: `${reasoningEffort} effort` }));
+  const pages: Record<string, unknown> = {
+    first: {
+      data: [
+        { id: "gpt-next", model: "gpt-next", displayName: "GPT-Next", description: "Newest", hidden: false, supportedReasoningEfforts: efforts("low", "xhigh", "ultra") },
+        { id: "gpt-internal", model: "gpt-internal", displayName: "Internal", hidden: true, supportedReasoningEfforts: efforts("low") },
+      ],
+      nextCursor: "page2",
+    },
+    page2: {
+      data: [{ id: "gpt-small", model: "gpt-small", displayName: "GPT-Small", description: "Fast", hidden: false, supportedReasoningEfforts: efforts("low", "max") }],
+      nextCursor: null,
+    },
+  };
+  for await (const line of createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    if (message.method === "initialize") {
+      console.log(JSON.stringify({ method: "configWarning", params: {} }));
+      console.log(JSON.stringify({ id: message.id, result: {} }));
+    } else if (message.method === "model/list") {
+      console.log(JSON.stringify({ id: message.id, result: pages[message.params.cursor ?? "first"] }));
+    }
+  }
 } else if (args[0] === "exec") {
   const resumed = args.includes("resume");
   if (process.env.CLOUD_ACP_FIXTURE_ECHO_CODEX_ARGS === "1") {
