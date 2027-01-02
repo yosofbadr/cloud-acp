@@ -3,6 +3,7 @@ import { rmSync, rmdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { SessionUpdate, ToolCallContent, ToolKind } from "@agentclientprotocol/sdk";
 import {
   CloudControlUnsupportedError,
@@ -18,6 +19,9 @@ const claudeSessionIdInText = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--
 const claudeSessionIdsGlobal = /(?:https:\/\/claude\.ai\/code\/|Session ID:\s*|--teleport\s+)((?:session|cse)_[A-Za-z0-9]+)\b/g;
 const teleportRepoPattern = /from a checkout of ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i;
 const localCommandPattern = /^\s*(?:<local-command-caveat>|<local-command-stdout>|<command-name>\/(?:cost|usage)<\/command-name>|<task-notification>)/;
+const localCommandOutputPattern = /^\s*<local-command-std(?:out|err)>([\s\S]*?)<\/local-command-std(?:out|err)>/;
+const commandRecordPattern = /^\s*(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>(\/[^<\s]+)<\/command-name>/;
+const typedCommandPattern = /^\s*(\/\S+)/;
 const teleportContinuePrefix = "This session is being continued from another machine.";
 const compactSummaryPrefix = "This session is being continued from a previous conversation that ran out of context.";
 const orphanedShellNotice = "Background shell command didn't finish before the previous session ended";
@@ -102,6 +106,8 @@ export interface AssistantTranscriptEvent {
   timestamp: string | null;
   text: string;
   model: string | null;
+  /** The slash command that printed this text. */
+  command?: string;
 }
 
 export type TranscriptEvent =
@@ -489,6 +495,25 @@ function isLocalTeleportNoise(text: string): boolean {
   return false;
 }
 
+function localCommandName(content: string): string | undefined {
+  return (content.match(commandRecordPattern) ?? content.match(typedCommandPattern))?.[1];
+}
+
+/** Reading a session through --teleport runs /cost in the copy, which Claude Code can log under another name. */
+function withoutTeleportProbe(records: unknown[]): unknown[] {
+  const turns: Array<{ index: number; content: unknown }> = [];
+  records.forEach((record, index) => {
+    if (!isObject(record) || record.isMeta === true) return;
+    const message = isObject(record.message) ? record.message : null;
+    if (record.type === "system" && record.subtype === "local_command") turns.push({ index, content: record.content });
+    else if (record.type === "user" || (record.type === "assistant" && message?.model !== "<synthetic>")) turns.push({ index, content: message?.content });
+  });
+  const [command, output] = turns.slice(-2);
+  if (typeof command?.content !== "string" || typeof output?.content !== "string") return records;
+  if (!localCommandName(command.content) || !localCommandOutputPattern.test(output.content)) return records;
+  return records.filter((_, index) => index !== command.index && index !== output.index);
+}
+
 export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTranscript {
   const events: TranscriptEvent[] = [];
   let branch: string | null = null;
@@ -499,6 +524,29 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
   let lastTimestamp: string | null = null;
   let turnComplete = false;
   let hasStopMarker = false;
+  let localCommand: string | undefined;
+  /** A command such as /context or /compact answers in the record itself, without a reply from the model. */
+  const addLocalCommand = (content: string, record: Record<string, unknown>, lineIndex: number): boolean => {
+    const output = content.match(localCommandOutputPattern)?.[1];
+    if (output === undefined) {
+      localCommand = localCommandName(content) ?? localCommand;
+      return false;
+    }
+    if (!output.trim()) return true;
+    const timestamp = typeof record.timestamp === "string" ? record.timestamp : null;
+    if (timestamp) lastTimestamp = timestamp;
+    turnComplete = true;
+    hasStopMarker = false;
+    events.push({
+      key: `${typeof record.uuid === "string" ? record.uuid : `line-${lineIndex}`}:0:assistant`,
+      kind: "assistant",
+      timestamp,
+      text: stripVTControlCharacters(output).trim(),
+      model: null,
+      command: localCommand,
+    });
+    return true;
+  };
 
   for (let lineIndex = 0; lineIndex < records.length; lineIndex += 1) {
     const record = records[lineIndex];
@@ -522,6 +570,8 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
       if (typeof record.subtype === "string" && STOP_SYSTEM_SUBTYPES.has(record.subtype) && events.length > 0) {
         turnComplete = true;
         hasStopMarker = true;
+      } else if (record.subtype === "local_command" && typeof record.content === "string") {
+        addLocalCommand(record.content, record, lineIndex);
       }
       continue;
     }
@@ -534,10 +584,13 @@ export function parseClaudeTranscriptRecords(records: unknown[]): ParsedClaudeTr
     if (record.type === "user") {
       const content = message?.content;
       if (typeof content === "string") {
+        if (addLocalCommand(content, record, lineIndex)) continue;
+        const command = content.match(commandRecordPattern)?.[1];
         if (isLocalTeleportNoise(content)) continue;
         if (timestamp) lastTimestamp = timestamp;
         turnComplete = false;
         hasStopMarker = false;
+        if (command) continue;
         events.push({
           key: `${recordId}:0:user`,
           kind: "user",
@@ -679,7 +732,7 @@ export function parseClaudeTranscript(jsonlText: string): ParsedClaudeTranscript
       continue;
     }
   }
-  return parseClaudeTranscriptRecords(records);
+  return parseClaudeTranscriptRecords(withoutTeleportProbe(records));
 }
 
 export async function resolveRepoForSession(
