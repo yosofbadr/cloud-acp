@@ -1,6 +1,6 @@
 {
   "name": "cloud-acp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Agent Client Protocol (ACP) adapter for Claude Cloud, Codex Cloud, Cursor Cloud, Google Jules, GitHub Copilot Cloud, and Devin Cloud sessions",
   "license": "MIT",
   "author": {
